@@ -1,8 +1,11 @@
 name: Build and release
 
-# Push a tag like v1.8.1 to build the Windows installer and publish it as a GitHub Release.
+# Publish a GitHub Release with a tag like v1.8.1 and this builds the Windows installer
+# and attaches it to that release. Pushing a v* tag directly also works.
 # You can also run it by hand from the Actions tab (it then only uploads the installer as a build artifact).
 on:
+  release:
+    types: [published]
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -30,7 +33,7 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_TYPE -eq "tag") { $v = $env:GITHUB_REF_NAME.TrimStart("v") }
+          if ($env:GITHUB_REF_TYPE -eq "tag" -or $env:GITHUB_EVENT_NAME -eq "release") { $v = $env:GITHUB_REF_NAME.TrimStart("v") }
           else { $v = (Select-String -Path yurivb.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value }
           "version=$v" >> $env:GITHUB_OUTPUT
 
@@ -62,6 +65,6 @@ jobs:
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_name }}
           name: YuriVB ${{ steps.ver.outputs.version }}
           files: installer/*.exe
-          generate_release_notes: true

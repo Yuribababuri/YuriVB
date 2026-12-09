@@ -107,7 +107,7 @@ To run straight from source without installing, run `build.bat` once and then `r
 ### Releasing a new version
 
 1. Change `APP_VERSION` in `yurivb.py` and `AppVersion` in `installer.iss`.
-2. Push a tag such as `v1.8.2`. GitHub Actions builds the installer on Windows and publishes it on the Releases page automatically.
+2. On GitHub, go to **Releases → Draft a new release**, create a tag such as `v1.8.2`, and click **Publish release**. GitHub Actions builds the installer on Windows and attaches it to the release automatically (it takes about 10 minutes).
 
 ## License
 
