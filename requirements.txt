@@ -1,0 +1,8 @@
+PySide6-Essentials
+numpy
+sounddevice
+soundfile
+keyboard
+pywin32
+faster-whisper
+pyinstaller
