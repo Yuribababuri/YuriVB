@@ -4,6 +4,12 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.8.3
+
+### Added
+- **Free offline AI voice built in.** The installer now includes Piper, so offline AI voices work without an API key or a special build.
+- **Cori voice pack (British, female).** Download `YuriVB-Voice-Cori-British-Female.zip` from this release, unzip it somewhere permanent, then in the **Voice** tab choose **Piper (local)** and Browse to `en_GB-cori-medium.onnx`. It's about 63 MB and runs on any PC. Voice of Cori Samuel (LibriVox), from NVIDIA's Hi-Fi TTS dataset, CC BY 4.0.
+
 ## 1.8.2
 
 ### Added
