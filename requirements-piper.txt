@@ -1,1 +1,2 @@
-piper-tts
+# 1.5+ is needed for newer voices such as en_GB-cori-medium. 2.0 drops 'import piper', which YuriVB uses.
+piper-tts>=1.5,<2

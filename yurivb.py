@@ -39,7 +39,7 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 
 from PySide6.QtCore import QObject, QPoint, QRegularExpression, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPalette,

@@ -82,7 +82,8 @@ You can change the global hotkeys in the **Hotkeys** tab. After speaking, the po
 
 - **ElevenLabs:** Use *Voice Design* to describe the voice you want, or pick one from the Voice Library. Then paste your API key and the voice's **Voice ID** into the Voice tab.
 - **OpenAI:** Pick a base voice, then describe the style in the **Style** box (accent, mood, pace, character).
-- **Piper (free, offline):** Download a voice from the Piper voices list. You need both the `.onnx` file and its `.onnx.json` file, kept in the same folder. Then click Browse to select the `.onnx` file.
+- **Piper (free, offline):** Download a voice from the Piper voices list. You need both the `.onnx` file and its `.onnx.json` file, kept in the same folder. Then click Browse to select the `.onnx` file. Installers from the releases page include Piper.
+  - **Cori voice pack (British, female):** download **`YuriVB-Voice-Cori-British-Female.zip`** from the releases page, unzip it somewhere permanent, choose *Piper (local)* and Browse to `en_GB-cori-medium.onnx`. About 63 MB, runs on any CPU. Voice of Cori Samuel (LibriVox), from NVIDIA's Hi-Fi TTS dataset, CC BY 4.0.
 
 ## Sending the voice into Discord or game chat
 

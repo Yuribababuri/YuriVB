@@ -19,7 +19,7 @@ pip install -r requirements.txt || (echo Package install failed & pause & exit /
 set EXTRA=
 if /I "%~1"=="piper" (
   pip install -r requirements-piper.txt || (echo Piper install failed & pause & exit /b 1)
-  set EXTRA=--collect-all piper --collect-all onnxruntime
+  set EXTRA=--collect-all piper --collect-all piper_tts --collect-all onnxruntime
 )
 
 echo.
