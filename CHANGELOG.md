@@ -1,0 +1,101 @@
+# YuriVB patch notes
+
+Each version lists what was **added** (new things), what was **changed**, and what was **fixed**.
+YuriVB shows these notes before it updates, and again after the update finishes.
+When you publish a release, write the next version's notes here first.
+
+## 1.8.2
+
+### Added
+- **Self-updater.** YuriVB can now update itself from its GitHub page. Go to **Settings → Updates** and click **Check for updates**, or let it check on its own about once a day.
+- When a new version is out, an **UPDATE** button appears in the title bar. Click it to read what's new, then update with one click. YuriVB downloads the installer, checks that it arrived safely, closes, updates and opens again by itself.
+- Your settings, sounds, voices and speech models are kept when you update.
+- **Patch notes** like these, split into Added and Fixed. You'll see them before you update, and a "What's new" window appears after an update. All past notes are under **Settings → Updates → Patch notes**.
+- A **Skip this version** option, if you'd rather not take a particular update.
+
+### Changed
+- Automatic update checks only happen in **idle mode**, so game mode still never uses the internet.
+
+## 1.8.1
+
+### Added
+- What you say now shows in the pop-out: live text while you're talking, then the final text while it's spoken. It shows over your game without taking focus away from it.
+- Options for this under Voice → Voice input: "Show what I say in the pop-out" and "Update that text live while I'm still talking".
+
+## 1.8.0
+
+### Added
+- **Auto listen:** listening starts when you talk and stops after a pause, then your words are spoken. It's tuned for whispers.
+- A sensitivity setting with a live mic level meter, and **Set from room noise** to set it for you.
+- A setting for how long a pause ends a take.
+- An option so auto listen doesn't hear YuriVB itself while it's speaking.
+
+### Fixed
+- In press-to-start mode, the talk button on the Speak page now works the same way as the key (it used to always act as hold-to-talk).
+- If a key release got lost (some VR and macro tools never send one), the next press of the push-to-talk key no longer gets stuck.
+- Changing the push-to-talk key no longer leaves an old key hook behind.
+
+## 1.7.1
+
+### Changed
+- The Christmas theme is much more festive: red bars with gold trim, candy-cane sliders and falling snow behind the pages.
+
+## 1.7.0
+
+### Added
+- 10 more secret themes, each unlocked by a code you can guess from its hint.
+- Free Christmas and Halloween themes.
+- Themes can now have their own fonts and title decorations.
+
+## 1.6.0
+
+### Added
+- The secret YuriVB Aurora theme, unlocked by a special code.
+
+## 1.5.2
+
+### Fixed
+- The app icon now shows on YuriVB.exe (it used to show as a blank page).
+- Windows refreshes its icon cache after a build, so the new icon appears straight away.
+
+## 1.5.1
+
+### Changed
+- New app icon: a magenta-to-seafoam gradient with a "Y" mouth and sound waves.
+
+## 1.5.0
+
+### Added
+- **Voice input (speech to text):** whisper into your mic and YuriVB speaks your words, using Whisper on your own PC.
+- Push-to-talk (hold, or press to start and stop), soft blips when listening starts and stops.
+- A one-time speech pack download so voice input can use an NVIDIA graphics card.
+
+## 1.4.0
+
+### Added
+- Soundboard folders.
+
+## 1.3.0
+
+### Added
+- **Soundboard:** play sounds with global key bindings, mixed with speech, with per-sound and master volume.
+
+## 1.2.0
+
+### Added
+- Natural Windows voices (through NaturalVoiceSAPIAdapter), a searchable voice list and a Refresh button.
+
+## 1.1.0
+
+### Changed
+- A brand-new look in the Windows 11 style: custom title bar with tabs, themes, a highlight colour of your choice, a see-through pop-out, and a see-through window option for game mode.
+
+## 1.0.1
+
+### Fixed
+- No sound after the first line on some audio devices.
+
+## 1.0.0
+
+### Added
+- First version: game mode (Windows voices) and idle mode (AI voices), the pop-out over games, hotkeys, output device choice and mic passthrough.

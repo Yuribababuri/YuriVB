@@ -25,7 +25,7 @@ if /I "%~1"=="piper" (
 echo.
 echo === Building app ===
 pyinstaller --noconfirm --onedir --windowed --uac-admin --name YuriVB --icon "%~dp0yurivb.ico" ^
-  --add-data "%~dp0yurivb.ico;." --hidden-import PySide6.QtSvg --hidden-import soundfile --collect-all faster_whisper --collect-all ctranslate2 --collect-all av --exclude-module tkinter ^
+  --add-data "%~dp0yurivb.ico;." --add-data "%~dp0CHANGELOG.md;." --hidden-import PySide6.QtSvg --hidden-import soundfile --collect-all faster_whisper --collect-all ctranslate2 --collect-all av --exclude-module tkinter ^
   --hidden-import pythoncom --hidden-import pywintypes --hidden-import win32com.client ^
   %EXTRA% yurivb.py || (echo Build failed & pause & exit /b 1)
 

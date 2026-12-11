@@ -1,7 +1,10 @@
 name: Build and release
 
-# Publish a GitHub Release with a tag like v1.8.1 and this builds the Windows installer
+# Publish a GitHub Release with a tag like v1.8.2 and this builds the Windows installer
 # and attaches it to that release. Pushing a v* tag directly also works.
+# The version always comes from APP_VERSION in yurivb.py, so the installer is named
+# YuriVB-Setup-<version>.exe whatever the tag is called (the in-app updater looks for that name).
+# The release text is replaced by that version's section of CHANGELOG.md (Added / Fixed).
 # You can also run it by hand from the Actions tab (it then only uploads the installer as a build artifact).
 on:
   release:
@@ -33,14 +36,38 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_TYPE -eq "tag" -or $env:GITHUB_EVENT_NAME -eq "release") { $v = $env:GITHUB_REF_NAME.TrimStart("v") }
-          else { $v = (Select-String -Path yurivb.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value }
+          $v = (Select-String -Path yurivb.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -match '^v?\d') {
+            if ($env:GITHUB_REF_NAME.TrimStart("v") -ne $v) {
+              Write-Output "::warning::Tag $env:GITHUB_REF_NAME doesn't match APP_VERSION $v in yurivb.py. Building $v."
+            }
+          }
           "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Patch notes for this version
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $out = @(); $inside = $false
+          foreach ($line in Get-Content CHANGELOG.md -Encoding utf8) {
+            if ($line -match '^##\s+(?!#)(.*)$') {
+              if ($inside) { break }
+              $inside = ($Matches[1] -match "(^|[^\d.])v?$([regex]::Escape($v))([^\d.]|$)")
+              continue
+            }
+            if ($inside) { $out += $line }
+          }
+          $text = ($out -join "`n").Trim()
+          if (-not $text) {
+            Write-Output "::warning::CHANGELOG.md has no section for $v"
+            $text = "Patch notes for this version weren't written yet."
+          }
+          Set-Content -Path release-notes.md -Value $text -Encoding utf8
 
       - name: Build app with PyInstaller
         run: >
           pyinstaller --noconfirm --onedir --windowed --uac-admin --name YuriVB --icon yurivb.ico
-          --add-data "yurivb.ico;." --hidden-import PySide6.QtSvg --hidden-import soundfile
+          --add-data "yurivb.ico;." --add-data "CHANGELOG.md;." --hidden-import PySide6.QtSvg --hidden-import soundfile
           --collect-all faster_whisper --collect-all ctranslate2 --collect-all av --exclude-module tkinter
           --collect-all piper --collect-all piper_tts --collect-all onnxruntime
           --hidden-import pythoncom --hidden-import pywintypes --hidden-import win32com.client
@@ -68,4 +95,5 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: YuriVB ${{ steps.ver.outputs.version }}
+          body_path: release-notes.md
           files: installer/*.exe
