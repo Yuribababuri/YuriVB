@@ -39,16 +39,16 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
 
 from PySide6.QtCore import QObject, QPoint, QRegularExpression, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPalette,
                            QRegularExpressionValidator)
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog,
                                QInputDialog, QListWidgetItem, QMenu, QMessageBox, QStyle,
                                QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider,
-                               QStackedWidget, QVBoxLayout, QWidget)
+                               QStackedWidget, QTextBrowser, QVBoxLayout, QWidget)
 
 IS_WIN = sys.platform == "win32"
 APP_NAME = "YuriVB"
@@ -150,6 +150,9 @@ DEFAULTS = {
     "stt_show_first": False,             # show recognised text in the pop-out before speaking
     "stt_cues": True,
     "stt_words": "",
+    "update_auto": True,                 # check GitHub for a new version (idle mode only, about once a day)
+    "update_last_check": 0,              # time of the last automatic check
+    "update_skip": "",                   # a version the user chose to skip
 }
 
 
@@ -825,6 +828,293 @@ def download_speech_pack(progress):
                 pass
     if not speech_pack_ready():
         raise RuntimeError("The speech pack downloaded but some files are missing.")
+
+
+# --------------------------------------------------------------------------- self-updater
+# New versions are published as GitHub Releases with the installer (YuriVB-Setup-<version>.exe) attached.
+# The app finds the newest one, downloads the installer, checks its SHA-256 against GitHub's, then closes
+# and lets a small helper script run the installer silently over the existing install and reopen YuriVB.
+# Settings, sounds and models in %APPDATA%\YuriVB are untouched (only uninstalling removes them).
+
+UPDATE_REPO = "Yuribababuri/YuriVB"
+UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=20"
+UPDATE_PAGE = f"https://github.com/{UPDATE_REPO}/releases/latest"
+UPDATE_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or APP_DIR, APP_NAME, "updates")
+UPDATE_PENDING = os.path.join(UPDATE_DIR, "pending.json")
+UPDATE_CHECK_EVERY = 20 * 3600          # automatic checks: at most about once a day
+_VERSION_RE = re.compile(r"(?<![\d.])v?(\d+(?:\.\d+){1,3})(?!\.?\d)", re.I)
+_SETUP_RE = re.compile(r"^YuriVB-Setup.*\.exe$", re.I)
+
+
+def version_tuple(v: str) -> tuple:
+    parts = [int(p) for p in re.findall(r"\d+", v or "")[:4]]
+    return tuple(parts + [0] * (4 - len(parts)))
+
+
+def _release_version(rel: dict, setups: list):
+    """A release's version: from its tag (v1.8.2), else an installer name (YuriVB-Setup-1.8.2.exe), else its title."""
+    tag = (rel.get("tag_name") or "").strip()
+    m = re.fullmatch(r"v?(\d+(?:\.\d+){1,3})", tag, re.I)
+    if m:
+        return m.group(1)
+    for a in setups:
+        m = _VERSION_RE.search(a["name"])
+        if m:
+            return m.group(1)
+    m = _VERSION_RE.search(rel.get("name") or "")
+    return m.group(1) if m else None
+
+
+def pick_update(releases: list, current: str = APP_VERSION):
+    """Newest published release that is newer than `current` and has an installer, or None."""
+    best = None
+    newer = {}                     # version -> patch notes, for every release newer than `current`
+    prefix = f"https://github.com/{UPDATE_REPO}/releases/download/".lower()
+    for rel in releases or []:
+        if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+            continue
+        setups = [a for a in rel.get("assets") or []
+                  if _SETUP_RE.match(a.get("name") or "")
+                  and (a.get("browser_download_url") or "").lower().startswith(prefix)]
+        ver = _release_version(rel, setups)
+        if not ver or version_tuple(ver) <= version_tuple(current):
+            continue
+        newer.setdefault(ver, (rel.get("body") or "").strip())
+        if not setups:
+            continue
+
+        def asset_version(a):
+            m = _VERSION_RE.search(a["name"])
+            return version_tuple(m.group(1)) if m else None
+        named = [a for a in setups if asset_version(a) == version_tuple(ver)]
+        if named:
+            asset = named[0]
+        elif len(setups) == 1:
+            asset = setups[0]
+        else:
+            continue   # several installers and none is clearly this version: don't guess
+        if best is not None and version_tuple(ver) <= version_tuple(best["version"]):
+            continue
+        digest = asset.get("digest") or ""
+        best = {
+            "version": ver,
+            "title": rel.get("name") or f"{APP_NAME} {ver}",
+            "page": rel.get("html_url") or UPDATE_PAGE,
+            "asset": asset["name"],
+            "url": asset["browser_download_url"],
+            "size": int(asset.get("size") or 0),
+            "sha256": digest[7:].lower() if digest.lower().startswith("sha256:") else "",
+        }
+    if best:
+        # Patch notes for every version between yours and the new one, newest first
+        vers = sorted((v for v in newer if version_tuple(v) <= version_tuple(best["version"])),
+                      key=version_tuple, reverse=True)
+        best["notes"] = "\n\n".join(f"## {APP_NAME} {v}\n\n{_strip_version_heading(newer[v], v)}"
+                                     for v in vers if newer[v])
+    return best
+
+
+def _strip_version_heading(md: str, ver: str) -> str:
+    """Release notes made from CHANGELOG.md may start with their own '## 1.8.2' line: drop it."""
+    lines = md.strip().splitlines()
+    if lines and lines[0].startswith("#") and ver in lines[0]:
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
+# Patch notes ship inside the app as CHANGELOG.md: "## <version>" then "### Added", "### Fixed" (and
+# "### Changed") lists. The release workflow also copies that version's part into the GitHub Release.
+PATCH_NOTE_ICONS = {"added": "✨ Added", "new": "✨ New", "fixed": "🔧 Fixed", "changed": "🔄 Changed",
+                    "improved": "🔄 Improved", "removed": "🗑 Removed"}
+
+
+def changelog_section(text: str, version: str) -> str:
+    """The part of CHANGELOG.md for one version (without its '## version' line), or ''."""
+    out, inside = [], False
+    for line in (text or "").splitlines():
+        m = re.match(r"^##\s+(?!#)(.*)$", line)
+        if m:
+            if inside:
+                break
+            v = _VERSION_RE.search(m.group(1))
+            inside = bool(v) and version_tuple(v.group(1)) == version_tuple(version)
+            continue
+        if inside:
+            out.append(line)
+    return "\n".join(out).strip()
+
+
+def pretty_patch_notes(md: str) -> str:
+    """Give the Added / Fixed / Changed headings an icon so they're easy to tell apart."""
+    def heading(m):
+        word = m.group(2).strip().rstrip(":")
+        return f"{m.group(1)} {PATCH_NOTE_ICONS.get(word.lower(), word)}"
+    return re.sub(r"^(#{3,4})\s+([A-Za-z]+:?)\s*$", heading, md or "", flags=re.M)
+
+
+def local_changelog() -> str:
+    try:
+        with open(resource_path("CHANGELOG.md"), encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _github_request(url: str):
+    return urllib.request.Request(url, headers={
+        "User-Agent": f"{APP_NAME}-updater/{APP_VERSION}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    })
+
+
+def check_for_update(current: str = APP_VERSION):
+    """Ask GitHub for the newest release. Returns pick_update()'s dict or None. Raises RuntimeError."""
+    try:
+        with urllib.request.urlopen(_github_request(UPDATE_API), timeout=20) as r:
+            releases = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 429):
+            raise RuntimeError("GitHub is limiting update checks right now - try again in an hour.")
+        if e.code == 404:
+            raise RuntimeError("The YuriVB releases page wasn't found on GitHub.")
+        raise RuntimeError(f"GitHub answered with error {e.code}.")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise RuntimeError(f"Couldn't reach GitHub ({getattr(e, 'reason', e)}).")
+    return pick_update(releases, current)
+
+
+def download_update(info: dict, progress, cancelled=lambda: False) -> str:
+    """Download the installer into UPDATE_DIR and verify it. Returns its path.
+
+    progress(fraction, message) is called from this (background) thread.
+    """
+    import hashlib
+    os.makedirs(UPDATE_DIR, exist_ok=True)
+    final = os.path.join(UPDATE_DIR, os.path.basename(info["asset"]))
+    for name in os.listdir(UPDATE_DIR):             # old installers and half downloads
+        p = os.path.join(UPDATE_DIR, name)
+        if p != final and name.lower().endswith((".exe", ".part")):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+    def sha256_of(path):
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    if os.path.isfile(final) and info.get("sha256") and sha256_of(final) == info["sha256"]:
+        progress(1.0, "Update already downloaded")
+        return final
+    tmp = final + ".part"
+    h = hashlib.sha256()
+    done, total = 0, info.get("size") or 0
+    try:
+        with urllib.request.urlopen(_github_request(info["url"]), timeout=60) as r, open(tmp, "wb") as out:
+            total = total or int(r.headers.get("Content-Length") or 0)
+            while True:
+                if cancelled():
+                    raise RuntimeError("Download cancelled.")
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                if done == 0 and not chunk.startswith(b"MZ"):
+                    raise RuntimeError("The download isn't a Windows program - not installing it.")
+                out.write(chunk)
+                h.update(chunk)
+                done += len(chunk)
+                if total:
+                    progress(min(done / total, 1.0), f"Downloading update… {done / 1e6:,.0f} / {total / 1e6:,.0f} MB")
+                else:
+                    progress(0.0, f"Downloading update… {done / 1e6:,.0f} MB")
+        if info.get("size") and done != info["size"]:
+            raise RuntimeError("The download was incomplete - please try again.")
+        if info.get("sha256") and h.hexdigest() != info["sha256"]:
+            raise RuntimeError("The download failed its safety check (SHA-256 mismatch) - not installing it.")
+        os.replace(tmp, final)
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Download failed ({getattr(e, 'reason', e)}).")
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    progress(1.0, "Update downloaded")
+    return final
+
+
+def _bat_quote(path: str) -> str:
+    return path.replace("%", "%%")
+
+
+def update_script(setup: str, app_exe: str, pid: int, log_path: str) -> str:
+    """The helper .cmd: waits for YuriVB to close, runs the installer silently, then reopens YuriVB."""
+    s, a, lg = _bat_quote(setup), _bat_quote(app_exe), _bat_quote(log_path)
+    return "\r\n".join([
+        "@echo off",
+        "chcp 65001 >nul",
+        "setlocal",
+        f"set PID={int(pid)}",
+        "set /a N=0",
+        ":wait",
+        'tasklist /FI "PID eq %PID%" /NH 2>nul | find " %PID% " >nul',
+        "if errorlevel 1 goto install",
+        "set /a N+=1",
+        "if %N% geq 60 goto install",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto wait",
+        ":install",
+        f'start "" /wait "{s}" /SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG="{lg}"',
+        f'del "{s}" >nul 2>&1',
+        f'start "" "{a}"',
+        '(goto) 2>nul & del "%~f0"',
+        "",
+    ])
+
+
+def can_self_install() -> bool:
+    """Only the installed app (a PyInstaller build on Windows) can update itself in place."""
+    return IS_WIN and bool(getattr(sys, "frozen", False))
+
+
+def start_update_install(setup: str, version: str) -> None:
+    """Start the helper script (hidden). The caller must then close YuriVB straight away."""
+    import subprocess
+    os.makedirs(UPDATE_DIR, exist_ok=True)
+    script = os.path.join(UPDATE_DIR, "install-update.cmd")
+    with open(script, "w", encoding="utf-8", newline="") as f:
+        f.write(update_script(setup, sys.executable, os.getpid(), os.path.join(UPDATE_DIR, "install.log")))
+    with open(UPDATE_PENDING, "w", encoding="utf-8") as f:
+        json.dump({"from": APP_VERSION, "to": version, "time": time.time()}, f)
+    flags = 0x08000000 | 0x00000200        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    kw = dict(cwd=UPDATE_DIR, close_fds=True, stdin=subprocess.DEVNULL,
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:   # leave any job object, so the helper survives YuriVB closing
+        subprocess.Popen(["cmd.exe", "/c", script], creationflags=flags | 0x01000000, **kw)
+    except OSError:
+        subprocess.Popen(["cmd.exe", "/c", script], creationflags=flags, **kw)
+    log(f"Update to {version}: started installer helper {script}")
+
+
+def finished_update_message():
+    """After an update, say how it went (once). Returns a status message or None."""
+    try:
+        with open(UPDATE_PENDING, encoding="utf-8") as f:
+            pending = json.load(f)
+        os.remove(UPDATE_PENDING)
+    except (OSError, ValueError):
+        return None
+    want = str(pending.get("to") or "")
+    if version_tuple(APP_VERSION) >= version_tuple(want):
+        log(f"Updated from {pending.get('from')} to {APP_VERSION}")
+        return f"✓ Updated to {APP_NAME} {APP_VERSION}"
+    log(f"Update to {want} didn't finish; still on {APP_VERSION}. See {os.path.join(UPDATE_DIR, 'install.log')}")
+    return f"The update to {want} didn't finish - try again from Settings → Updates"
 
 
 def cuda_available() -> bool:
@@ -1507,6 +1797,8 @@ QLabel#pagetitle { font-size: 20pt; font-weight: 600; }
 QFrame#card { background: $card; border: 1px solid $border; border-radius: 8px; }
 QLabel#cardtitle { font-size: 11pt; font-weight: 600; }
 QLabel#muted { color: $muted; }
+QDialog#notesdlg { background: $root_bg; }
+QTextBrowser#notes { background: $card; border: 1px solid $border; border-radius: 8px; padding: 8px 12px; }
 QLineEdit, QPlainTextEdit, QComboBox { background: $input; border: 1px solid $border;
                   border-bottom: 1px solid $muted; border-radius: 5px; padding: 6px 8px;
                   selection-background-color: $accent; selection-color: $on_accent; }
@@ -1586,6 +1878,9 @@ STT_STATE_STYLE = {   # state -> (colour, title bar text)
     "error": ("#ff5c5c", "MIC ERROR"),
 }
 GLYPH_MIN, GLYPH_MAX, GLYPH_RESTORE, GLYPH_CLOSE = "", "", "", ""
+
+
+UPDATE_COLOR = "#2ec4a6"   # seafoam, from the icon
 
 
 class Bus(QObject):
@@ -1697,6 +1992,17 @@ class TitleBar(QWidget):
         self.tabs.button(0).setChecked(True)
         h.addStretch(1)
 
+        self.upd = QPushButton()
+        self.upd.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.upd.setToolTip("A new version of YuriVB is out: click to see what's new and update")
+        self.upd.clicked.connect(main.show_update_dialog)
+        self.upd.setStyleSheet(f"QPushButton {{ background: {rgba(UPDATE_COLOR, 38)}; color: {UPDATE_COLOR}; "
+                               f"border: 1px solid {rgba(UPDATE_COLOR, 110)}; border-radius: 11px; padding: 3px 12px; "
+                               f"font-size: 8pt; font-weight: 700; }} "
+                               f"QPushButton:hover {{ background: {rgba(UPDATE_COLOR, 70)}; }}")
+        self.upd.setVisible(False)
+        h.addWidget(self.upd)
+        h.addSpacing(6)
         self.pill = QPushButton()
         self.pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pill.setToolTip("Click to switch between game mode and idle mode")
@@ -1738,6 +2044,10 @@ class TitleBar(QWidget):
         self.mic.setStyleSheet(f"QPushButton {{ background: {rgba(color, 38)}; color: {color}; border: 1px solid "
                                f"{rgba(color, 110)}; border-radius: 11px; padding: 3px 12px; font-size: 8pt; "
                                f"font-weight: 700; }} QPushButton:hover {{ background: {rgba(color, 70)}; }}")
+
+    def set_update(self, version):
+        self.upd.setText(f"⬆  UPDATE {version}" if version else "")
+        self.upd.setVisible(bool(version))
 
     def set_maximized(self, maxed: bool):
         self.btn_max.setText(GLYPH_RESTORE if maxed else GLYPH_MAX)
@@ -1993,6 +2303,9 @@ class MainWindow(QWidget):
         self._cues = (make_cue(660, 990), make_cue(880, 520)) if np is not None else None
         self.passthrough = Passthrough()
         self.hotkeys = Hotkeys(self)
+        self.update_info = None      # newest release from GitHub, when it's newer than this version
+        self._update_path = None     # downloaded installer
+        self._update_busy = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(1, 1, 1, 1)
@@ -2044,6 +2357,9 @@ class MainWindow(QWidget):
             self.set_status("Missing packages: " + ", ".join(MISSING) + " - run build.bat")
         elif err:
             self.set_status(err)
+        self._after_update_check_startup()
+        self._update_timer = QTimer(self, interval=3600_000, timeout=self._maybe_auto_check)
+        self._update_timer.start()
 
     # ---------------------------------------------------------------- plumbing
     def post(self, *event):
@@ -2083,6 +2399,12 @@ class MainWindow(QWidget):
             self._speechpack_progress(event[1], event[2])
         elif kind == "speechpack_done":
             self._speechpack_done(event[1])
+        elif kind == "update_checked":
+            self._update_checked(event[1], event[2], event[3])
+        elif kind == "update_progress":
+            self._update_progress(event[1], event[2])
+        elif kind == "update_downloaded":
+            self._update_downloaded(event[1], event[2])
 
     def set_status(self, msg: str):
         self.status.setText(msg)
@@ -2229,6 +2551,8 @@ class MainWindow(QWidget):
             self.worker.unload_ai()
             if self.cfg["minimize_in_game_mode"] and not startup:
                 self.showMinimized()
+        elif not startup:
+            QTimer.singleShot(3000, self._maybe_auto_check)
 
     def _apply_opacity(self):
         self.setWindowOpacity(self.cfg["game_opacity"] / 100 if self.cfg["mode"] == "game" else 1.0)
@@ -2267,6 +2591,208 @@ class MainWindow(QWidget):
         self.popout.close()
         e.accept()
         QApplication.instance().quit()
+
+    # ---------------------------------------------------------------- updates
+    def _after_update_check_startup(self):
+        msg = finished_update_message()
+        if msg:
+            self.set_status(msg)
+            if msg.startswith("✓"):
+                notes = changelog_section(local_changelog(), APP_VERSION)
+                if notes:
+                    QTimer.singleShot(600, lambda: self.show_patch_notes(
+                        f"What's new in {APP_NAME} {APP_VERSION}", f"## {APP_NAME} {APP_VERSION}\n\n{notes}"))
+        QTimer.singleShot(10_000, self._maybe_auto_check)
+
+    def _maybe_auto_check(self):
+        """Automatic check: only in idle mode (game mode stays offline), at most about once a day."""
+        if (not self.cfg["update_auto"] or self.cfg["mode"] != "idle" or self._update_busy
+                or self.update_info is not None):
+            return
+        if time.time() - float(self.cfg.get("update_last_check") or 0) < UPDATE_CHECK_EVERY:
+            return
+        self.cfg["update_last_check"] = time.time()
+        self.save_later()
+        self.check_updates(manual=False)
+
+    def check_updates(self, manual: bool = True):
+        if self._update_busy:
+            return
+        self._update_busy = True
+        if hasattr(self, "upd_check_btn"):
+            self.upd_check_btn.setEnabled(False)
+            self.upd_info.setText("Checking GitHub for a new version…")
+
+        def job():
+            try:
+                self.post("update_checked", check_for_update(), None, manual)
+            except Exception as e:
+                log(f"Update check failed: {e}")
+                self.post("update_checked", None, str(e), manual)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _update_checked(self, info, err, manual):
+        self._update_busy = False
+        self.upd_check_btn.setEnabled(True)
+        if err:
+            self.upd_info.setText(f"Couldn't check for updates: {err}")
+            if manual:
+                self.set_status("Update check failed")
+            return
+        if not info:
+            self.update_info = None
+            self.upd_info.setText(f"You're up to date ({APP_NAME} {APP_VERSION}). "
+                                  f"Last checked {time.strftime('%H:%M')}.")
+            self._show_update_ui()
+            if manual:
+                self.set_status(f"{APP_NAME} is up to date")
+            return
+        log(f"Update available: {info['version']} ({info['asset']})")
+        self.update_info = info
+        if self._update_path and not os.path.basename(self._update_path) == info["asset"]:
+            self._update_path = None
+        skipped = not manual and info["version"] == self.cfg["update_skip"]
+        self._show_update_ui(hide_pill=skipped)
+        if manual:
+            self.show_update_dialog()
+        elif not skipped:
+            self.set_status(f"⬆ {APP_NAME} {info['version']} is available - click UPDATE at the top to see what's new")
+
+    def _show_update_ui(self, hide_pill=False):
+        info = self.update_info
+        self.titlebar.set_update(None if (info is None or hide_pill) else info["version"])
+        self.upd_now_btn.setVisible(info is not None)
+        self.upd_notes_btn.setVisible(info is not None)
+        if info is not None and not self._update_busy:
+            mb = f" ({info['size'] / 1e6:,.0f} MB)" if info.get("size") else ""
+            ready = self._update_path is not None
+            self.upd_info.setText(f"{APP_NAME} {info['version']} is available - you have {APP_VERSION}."
+                                  + (" It's downloaded and ready to install." if ready else ""))
+            self.upd_now_btn.setText("Install and restart" if ready else f"Update to {info['version']}{mb}")
+
+    def show_patch_notes(self, title: str, markdown: str, buttons=None):
+        """Patch notes in a themed window. buttons: [(label, role_name)]. Returns the chosen role or None."""
+        dlg = QDialog(self)
+        dlg.setObjectName("notesdlg")
+        dlg.setWindowTitle(title)
+        dlg.resize(560, 520)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+        head = QLabel(title)
+        head.setObjectName("cardtitle")
+        head.setWordWrap(True)
+        lay.addWidget(head)
+        view = QTextBrowser()
+        view.setObjectName("notes")
+        view.setOpenExternalLinks(True)
+        view.setMarkdown(pretty_patch_notes(markdown) or "_No patch notes were written for this version._")
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        chosen = {"role": None}
+        for label, role in (buttons or [("Close", None)]):
+            b = QPushButton(label)
+            if role == "update":
+                b.setObjectName("accent")
+                b.setDefault(True)
+
+            def pick(_=False, role=role):
+                chosen["role"] = role
+                dlg.accept()
+            b.clicked.connect(pick)
+            row.addWidget(b)
+        lay.addLayout(row)
+        dlg.exec()
+        return chosen["role"]
+
+    def show_update_dialog(self):
+        info = self.update_info
+        if info is None:
+            self.check_updates(manual=True)
+            return
+        size = f" · {info['size'] / 1e6:,.0f} MB download" if info.get("size") else ""
+        title = f"{APP_NAME} {info['version']} is available (you have {APP_VERSION}){size}"
+        if can_self_install():
+            buttons = [("Skip this version", "skip"), ("Later", None),
+                       ("Install and restart" if self._update_path else "Update now", "update")]
+        else:
+            buttons = [("Later", None), ("Open download page", "page")]
+        role = self.show_patch_notes(title, info.get("notes") or "", buttons)
+        if role == "skip":
+            self.cfg["update_skip"] = info["version"]
+            self.save_later()
+            self.titlebar.set_update(None)
+            self.set_status(f"Skipped {info['version']} - you can still update from Settings → Updates")
+        elif role == "page":
+            QDesktopServices.openUrl(QUrl(info.get("page") or UPDATE_PAGE))
+        elif role == "update":
+            self.start_update()
+
+    def start_update(self):
+        info = self.update_info
+        if info is None or self._update_busy:
+            return
+        if not can_self_install():
+            QDesktopServices.openUrl(QUrl(info.get("page") or UPDATE_PAGE))
+            return
+        if self._update_path and os.path.isfile(self._update_path):
+            self._install_update()
+            return
+        self._update_busy = True
+        self.upd_now_btn.setEnabled(False)
+        self.upd_check_btn.setEnabled(False)
+        self.upd_bar.setVisible(True)
+        self.upd_bar.setValue(0)
+
+        def job():
+            try:
+                path = download_update(info, lambda f, m: self.post("update_progress", f, m))
+                self.post("update_downloaded", path, None)
+            except Exception as e:
+                log(traceback.format_exc())
+                self.post("update_downloaded", None, str(e))
+        threading.Thread(target=job, daemon=True).start()
+
+    def _update_progress(self, frac: float, msg: str):
+        self.upd_bar.setValue(int(frac * 100))
+        self.upd_info.setText(msg)
+        self.set_status(msg)
+
+    def _update_downloaded(self, path, err):
+        self._update_busy = False
+        self.upd_now_btn.setEnabled(True)
+        self.upd_check_btn.setEnabled(True)
+        self.upd_bar.setVisible(False)
+        if err:
+            self.upd_info.setText(f"Update failed: {err}")
+            self.set_status("Update download failed")
+            return
+        self._update_path = path
+        self._show_update_ui()
+        box = QMessageBox(self)
+        box.setWindowTitle(APP_NAME)
+        box.setText(f"{APP_NAME} {self.update_info['version']} is ready to install.")
+        box.setInformativeText(f"{APP_NAME} will close, update itself, and open again in about half a minute. "
+                               "Your settings, sounds and voices are kept.")
+        now = box.addButton("Install and restart", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is now:
+            self._install_update()
+        else:
+            self.set_status("Update downloaded - install it any time from Settings → Updates")
+
+    def _install_update(self):
+        try:
+            start_update_install(self._update_path, self.update_info["version"])
+        except Exception as e:
+            log(traceback.format_exc())
+            self.upd_info.setText(f"Couldn't start the installer: {e}")
+            self.set_status("Couldn't start the update")
+            return
+        self.set_status("Updating - YuriVB will reopen in a moment…")
+        QTimer.singleShot(150, self.close)
 
     # ---------------------------------------------------------------- voice input (speech to text)
     def set_stt(self, on: bool):
@@ -3721,6 +4247,51 @@ class MainWindow(QWidget):
         hk.row("", apply, "In text boxes, Shift+Enter speaks. In the pop-out, Esc hides it and you can drag it "
                           "by its edge. The pop-out shows over borderless / windowed full-screen games.")
         v.addWidget(hk)
+
+        up = Card("Updates", f"You have {APP_NAME} {APP_VERSION}. New versions come from YuriVB's GitHub page.")
+        uw = QWidget()
+        ul = QVBoxLayout(uw)
+        ul.setContentsMargins(0, 0, 0, 0)
+        ul.setSpacing(6)
+        self.upd_info = QLabel("Not checked yet.")
+        self.upd_info.setObjectName("muted")
+        self.upd_info.setWordWrap(True)
+        self.upd_bar = QProgressBar()
+        self.upd_bar.setRange(0, 100)
+        self.upd_bar.setTextVisible(False)
+        self.upd_bar.setFixedHeight(6)
+        self.upd_bar.setVisible(False)
+        urow = QHBoxLayout()
+        self.upd_check_btn = QPushButton("Check for updates")
+        self.upd_check_btn.clicked.connect(lambda: self.check_updates(manual=True))
+        self.upd_now_btn = QPushButton()
+        self.upd_now_btn.setObjectName("accent")
+        self.upd_now_btn.clicked.connect(self.start_update)
+        self.upd_notes_btn = QPushButton("What's new?")
+        self.upd_notes_btn.clicked.connect(self.show_update_dialog)
+        my_notes = QPushButton("Patch notes")
+        my_notes.setToolTip("Everything that was added and fixed in each version")
+        my_notes.clicked.connect(lambda: self.show_patch_notes(f"{APP_NAME} patch notes",
+                                                               re.sub(r"^# .*\n", "", local_changelog(), count=1)))
+        for b in (self.upd_check_btn, self.upd_now_btn, self.upd_notes_btn):
+            urow.addWidget(b)
+        urow.addStretch(1)
+        urow.addWidget(my_notes)
+        ul.addWidget(self.upd_info)
+        ul.addWidget(self.upd_bar)
+        ul.addLayout(urow)
+        up.row(None, uw)
+        up.row(None, self._check("update_auto", "Check for updates automatically (about once a day)"),
+               None)
+        hint = QLabel("Automatic checks only happen in idle mode, so game mode never uses the internet. Updating "
+                      "downloads the new installer, checks it, then closes YuriVB, installs and reopens it. "
+                      "Your settings, sounds and voices are kept.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        up.row(None, hint)
+        v.addWidget(up)
+        self.upd_now_btn.setVisible(False)
+        self.upd_notes_btn.setVisible(False)
         v.addStretch(1)
         return page
 

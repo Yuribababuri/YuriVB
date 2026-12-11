@@ -15,7 +15,15 @@ Good to know:
 - Only one copy of YuriVB runs at a time. Opening it again just brings the existing window to the front.
 - YuriVB appears in the Start menu. Uninstall it from *Settings → Apps* like any other program.
 - **AI voices:** enter your own API key in the Voice tab. Keys are stored only on your PC.
-- To update, download the newest installer and run it. It installs over the old version.
+
+## Updating
+
+From version 1.8.2, YuriVB updates itself.
+- When a new version is out, an **⬆ UPDATE** button appears at the top of the window. Click it to read the patch notes (what was **added** and what was **fixed**), then click **Update now**.
+- YuriVB downloads the new installer from this page, checks it with GitHub's SHA-256 checksum, then closes, installs and opens again by itself. Your settings, sounds and voices are kept.
+- You can also check by hand under **Settings → Updates**, read every version's patch notes there, or skip a version you don't want.
+- YuriVB checks on its own about once a day, but **only in idle mode**, so game mode never uses the internet. You can turn the automatic check off.
+- On older versions (1.8.1 and before), download the newest installer and run it once. It installs over the old version.
 
 ## Look and feel
 
@@ -107,7 +115,9 @@ To run straight from source without installing, run `build.bat` once and then `r
 ### Releasing a new version
 
 1. Change `APP_VERSION` in `yurivb.py` and `AppVersion` in `installer.iss`.
-2. On GitHub, go to **Releases → Draft a new release**, create a tag such as `v1.8.2`, and click **Publish release**. GitHub Actions builds the installer on Windows and attaches it to the release automatically (it takes about 10 minutes).
+2. Add a section for the new version at the top of **`CHANGELOG.md`**, with `### Added` and `### Fixed` lists (and `### Changed` if needed). These are the patch notes people see in the app before and after updating.
+3. On GitHub, go to **Releases → Draft a new release**, create a tag such as `v1.8.2`, and click **Publish release**. GitHub Actions builds the installer on Windows, attaches it to the release, and fills in the release text from `CHANGELOG.md` (it takes about 10 minutes).
+4. Everyone's YuriVB then finds the update by itself. The installer must be named `YuriVB-Setup-<version>.exe`; the workflow does this for you, using `APP_VERSION`.
 
 ## License
 
