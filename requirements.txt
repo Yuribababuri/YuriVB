@@ -3,6 +3,7 @@ numpy
 sounddevice
 soundfile
 keyboard
+openvr
 pywin32
 faster-whisper
 pyinstaller

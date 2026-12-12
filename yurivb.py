@@ -39,7 +39,7 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.9.0"
 
 from PySide6.QtCore import QObject, QPoint, QRegularExpression, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPalette,
@@ -147,6 +147,7 @@ DEFAULTS = {
     "stt_popout_text": True,             # show what you say in the pop-out (without taking focus)
     "stt_live_text": True,               # update that text live while you're still talking
     "stt_toggle_hotkey": "",
+    "stt_vr_ptt": True,                  # SteamVR controller button as push-to-talk (bound in SteamVR)
     "stt_show_first": False,             # show recognised text in the pop-out before speaking
     "stt_cues": True,
     "stt_words": "",
@@ -1506,6 +1507,156 @@ class Hotkeys:
                 pass
         self.handles = []
 
+# --------------------------------------------------------------------------- SteamVR controller input
+
+VR_APP_KEY = "yurivb.app"
+VR_STATUS_TEXT = {
+    "off": "Off",
+    "no_openvr": "The SteamVR part of YuriVB is missing (openvr package) - reinstall YuriVB",
+    "no_steamvr": "SteamVR isn't installed on this PC",
+    "waiting": "Waiting for SteamVR - start SteamVR and it connects by itself",
+    "connected": "Connected to SteamVR",
+    "error": "SteamVR error - see yurivb.log",
+}
+
+
+class SteamVRInput(threading.Thread):
+    """Reads YuriVB's "Push to talk" action from SteamVR, so any VR controller button can be push-to-talk.
+
+    YuriVB joins SteamVR as a background app: it never starts SteamVR, and SteamVR closing doesn't close
+    YuriVB. The button is chosen in SteamVR's own binding screen (defaults are in the steamvr folder).
+    When SteamVR or the openvr package isn't there, this just waits and costs nothing.
+    """
+
+    POLL_S = 1 / 60
+
+    def __init__(self, on_button, on_status):
+        super().__init__(daemon=True, name="SteamVRInput")
+        self.on_button = on_button        # on_button(down: bool), called on this thread
+        self.on_status = on_status        # on_status(state: str), called on this thread
+        self.state = "off"
+        self._wanted = False
+        self._wake = threading.Event()
+        self._open_bindings = False
+        self._ovr = None
+
+    # called from the UI thread
+    def set_wanted(self, on: bool):
+        if on != self._wanted:
+            self._wanted = on
+            self._wake.set()
+
+    def open_bindings(self):
+        self._open_bindings = True
+
+    def _set_state(self, state: str):
+        if state != self.state:
+            self.state = state
+            log(f"SteamVR: {state}")
+            self.on_status(state)
+
+    def _sleep(self, seconds: float):
+        """Wait, but wake straight away when switched on or off."""
+        self._wake.wait(seconds)
+        self._wake.clear()
+
+    def run(self):
+        while True:
+            if not self._wanted:
+                self._set_state("off")
+                self._sleep(3600)
+                continue
+            if self._ovr is None:
+                try:
+                    import openvr
+                    self._ovr = openvr
+                except Exception as e:
+                    log(f"openvr unavailable: {e}")
+                    self._set_state("no_openvr")
+                    self._sleep(3600)
+                    continue
+            ovr = self._ovr
+            try:
+                if not ovr.isRuntimeInstalled():
+                    self._set_state("no_steamvr")
+                    self._sleep(60)
+                    continue
+                ovr.init(ovr.VRApplication_Background)
+            except ovr.error_code.OpenVRError:
+                self._set_state("waiting")   # SteamVR isn't running yet (or is still starting)
+                self._sleep(3)
+                continue
+            except Exception:
+                log(traceback.format_exc())
+                self._set_state("error")
+                self._sleep(30)
+                continue
+            try:
+                self._session(ovr)
+            except Exception:
+                log(traceback.format_exc())
+                self._set_state("error")
+                self._sleep(5)
+            finally:
+                try:
+                    ovr.shutdown()
+                except Exception:
+                    pass
+            self._sleep(3)   # SteamVR quit or failed: give it a moment before connecting again
+
+    def _register(self, ovr) -> str:
+        """Tell SteamVR about the actions and default bindings. Returns the action manifest path."""
+        actions = resource_path(os.path.join("steamvr", "actions.json"))
+        manifest = os.path.join(APP_DIR, "yurivb.vrmanifest")
+        app = {"app_key": VR_APP_KEY, "launch_type": "binary", "binary_path_windows": sys.executable,
+               "is_dashboard_overlay": True, "action_manifest_path": actions,
+               "strings": {"en_us": {"name": APP_NAME, "description": "Text to speech and voice input"}}}
+        try:
+            with open(manifest, "w", encoding="utf-8") as f:
+                json.dump({"source": "builtin", "applications": [app]}, f, indent=2)
+            apps = ovr.VRApplications()
+            apps.addApplicationManifest(manifest, True)   # temporary: SteamVR won't list or auto-start it
+            apps.identifyApplication(os.getpid(), VR_APP_KEY)
+        except Exception as e:
+            # Not fatal: SteamVR then names the app after the .exe, and the binding still works
+            log(f"SteamVR app manifest not registered: {e}")
+        return actions
+
+    def _session(self, ovr):
+        vr_input = ovr.VRInput()
+        vr_input.setActionManifestPath(self._register(ovr))
+        action_set = vr_input.getActionSetHandle("/actions/yurivb")
+        ptt = vr_input.getActionHandle("/actions/yurivb/in/push_to_talk")
+        sets = (ovr.VRActiveActionSet_t * 1)()
+        sets[0].ulActionSet = action_set
+        system = ovr.VRSystem()
+        event = ovr.VREvent_t()
+        down = False
+        self._set_state("connected")
+        try:
+            while self._wanted:
+                while system.pollNextEvent(event):
+                    if event.eventType == ovr.VREvent_Quit:
+                        system.acknowledgeQuit_Exiting()
+                        self._set_state("waiting")
+                        return
+                if self._open_bindings:
+                    self._open_bindings = False
+                    try:
+                        vr_input.openBindingUI(VR_APP_KEY, action_set, ovr.k_ulInvalidInputValueHandle, True)
+                    except Exception as e:
+                        log(f"openBindingUI: {e}")
+                vr_input.updateActionState(sets)
+                data = vr_input.getDigitalActionData(ptt, ovr.k_ulInvalidInputValueHandle)
+                now = bool(data.bActive and data.bState)
+                if now != down:
+                    down = now
+                    self.on_button(down)
+                time.sleep(self.POLL_S)
+        finally:
+            if down:
+                self.on_button(False)   # never leave a hold-to-talk take running
+
 # --------------------------------------------------------------------------- theme
 
 DARK = dict(bg="#202020", title="#1b1b1b", card="#2b2b2b", input="#1e1e1e", hover="#383838",
@@ -2303,6 +2454,8 @@ class MainWindow(QWidget):
         self._cues = (make_cue(660, 990), make_cue(880, 520)) if np is not None else None
         self.passthrough = Passthrough()
         self.hotkeys = Hotkeys(self)
+        self.vr = SteamVRInput(self._vr_button, lambda st: self.post("vr_state", st))
+        self.vr.start()
         self.update_info = None      # newest release from GitHub, when it's newer than this version
         self._update_path = None     # downloaded installer
         self._update_busy = False
@@ -2393,6 +2546,8 @@ class MainWindow(QWidget):
         elif kind == "stt_partial":
             if event[1] == self._take and self.stt_state == "listening" and self.cfg["stt_popout_text"]:
                 self.popout.set_caption(f"● {event[2]}…", live=True)
+        elif kind == "vr_state":
+            self._show_vr_state(event[1])
         elif kind == "ptt_captured":
             self._on_ptt_captured(event[1])
         elif kind == "speechpack":
@@ -2582,6 +2737,7 @@ class MainWindow(QWidget):
         self.cfg["win_geom"] = [g.x(), g.y(), g.width(), g.height()]
         self.hotkeys.clear()
         self._unhook_ptt()
+        self.vr.set_wanted(False)
         self.recorder.close()
         self.passthrough.stop()
         self.worker.stop()
@@ -2810,6 +2966,7 @@ class MainWindow(QWidget):
                 return
             self.cfg["stt_enabled"] = True
             self._hook_ptt()
+            self._apply_vr()
             self._show_stt_state("loading", "Loading speech model…")
             self.stt.load()
             if self.cfg["mic_passthrough"]:
@@ -2817,6 +2974,7 @@ class MainWindow(QWidget):
         else:
             self.cfg["stt_enabled"] = False
             self._unhook_ptt()
+            self._apply_vr()
             self.recorder.close()
             self.stt.unload()
             self._show_stt_state("off", "Voice input off")
@@ -2904,6 +3062,33 @@ class MainWindow(QWidget):
         self._ptt_down = False
         if self.cfg["stt_ptt_style"] == "hold":
             self._listen_stop("key")
+
+    # SteamVR controller button: runs on the SteamVR thread, like the keyboard hook
+    def _vr_button(self, down: bool):
+        style = self.cfg["stt_ptt_style"]
+        if down:
+            if style == "toggle":
+                self._listen_toggle("vr")
+            else:
+                self._listen_start("vr")
+        elif style == "hold":
+            self._listen_stop("vr")
+
+    def _apply_vr(self):
+        self.vr.set_wanted(bool(self.cfg["stt_enabled"] and self.cfg["stt_vr_ptt"]))
+        self._show_vr_state(self.vr.state)
+
+    def _show_vr_state(self, state: str):
+        if not hasattr(self, "vr_info"):
+            return
+        if state == "off":
+            text = ("Off" if not self.cfg["stt_vr_ptt"] else "Starts when voice input is on")
+        else:
+            text = VR_STATUS_TEXT.get(state, state)
+        self.vr_info.setText(text)
+        self.vr_bind_btn.setEnabled(state == "connected")
+        if state == "connected" and self.cfg["stt_enabled"]:
+            self.set_status("SteamVR connected - your controller's push-to-talk button is ready")
 
     def _listen_toggle(self, source):
         if self.recorder.recording and self.recorder.source != "auto":
@@ -3886,8 +4071,32 @@ class MainWindow(QWidget):
         style.currentIndexChanged.connect(style_changed)
         kh.addWidget(self.ptt_btn)
         kh.addWidget(style, 1)
-        st.row("Push-to-talk", keyrow, "A single key, e.g. F8, Num 0 or Right Ctrl. 'Press to start, press to stop' "
-                                       "is easier to map to a VR controller button.")
+        st.row("Push-to-talk", keyrow, "A single key, e.g. F8, Num 0 or Right Ctrl. The style also applies to "
+                                       "the on-screen talk button and the SteamVR controller button.")
+
+        vrrow = QWidget()
+        vl = QVBoxLayout(vrrow)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(6)
+        vl.addWidget(self._check("stt_vr_ptt", "Use a VR controller button for push-to-talk (SteamVR)",
+                                 after=self._apply_vr))
+        vrh = QHBoxLayout()
+        self.vr_info = QLabel()
+        self.vr_info.setObjectName("muted")
+        self.vr_info.setWordWrap(True)
+        self.vr_bind_btn = QPushButton("Choose button…")
+        self.vr_bind_btn.setToolTip("Opens SteamVR's controller binding screen for YuriVB")
+        self.vr_bind_btn.clicked.connect(lambda: (self.vr.open_bindings(),
+                                                  self.set_status("Opening SteamVR controller bindings…")))
+        vrh.addWidget(self.vr_info, 1)
+        vrh.addWidget(self.vr_bind_btn)
+        vl.addLayout(vrh)
+        st.row("VR controller", vrrow, "Works with Index, Quest / Rift, Vive, WMR and other SteamVR controllers. "
+                                       "The default is clicking the left thumbstick (left trackpad on Vive wands). "
+                                       "To change it: Choose button, or SteamVR > Settings > Controllers > "
+                                       "Manage Controller Bindings > YuriVB. Needs SteamVR running; the keyboard key "
+                                       "keeps working too.")
+        self._show_vr_state(self.vr.state)
 
         self.auto_check = QCheckBox("Auto listen: start when I talk, stop when I pause")
         self.auto_check.setChecked(bool(self.cfg["stt_auto"]))

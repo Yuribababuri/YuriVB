@@ -1,0 +1,30 @@
+{
+  "action_manifest_version": 0,
+  "alias_info": {},
+  "app_key": "yurivb.app",
+  "category": "steamvr_input",
+  "controller_type": "hpmotioncontroller",
+  "name": "YuriVB default for HP Reverb G2 controllers",
+  "description": "Push to talk on the left thumbstick click. Change it in SteamVR > Settings > Controllers > Manage Controller Bindings > YuriVB.",
+  "options": {},
+  "simulated_actions": [],
+  "bindings": {
+    "/actions/yurivb": {
+      "chords": [],
+      "haptics": [],
+      "poses": [],
+      "skeleton": [],
+      "sources": [
+        {
+          "path": "/user/hand/left/input/joystick",
+          "mode": "button",
+          "inputs": {
+            "click": {
+              "output": "/actions/yurivb/in/push_to_talk"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

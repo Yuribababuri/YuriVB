@@ -4,6 +4,14 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.9.0
+
+### Added
+- **VR controller push-to-talk (SteamVR).** Press a button on your VR controller to talk, instead of a keyboard key. It works with Valve Index, Quest / Rift, Vive, Windows Mixed Reality and other SteamVR controllers.
+- The default button is **clicking the left thumbstick** (the left trackpad on Vive wands). To pick a different button, go to **Voice → VR controller → Choose button…** while SteamVR is running, or in SteamVR open **Settings → Controllers → Manage Controller Bindings → YuriVB**.
+- It follows your push-to-talk style (hold to talk, or press to start and press to stop), and your keyboard key and Auto listen keep working alongside it.
+- YuriVB connects to SteamVR by itself whenever SteamVR is running and voice input is on. It never starts SteamVR, and works as before on PCs without VR. You can turn it off in **Voice → VR controller**.
+
 ## 1.8.3
 
 ### Added
