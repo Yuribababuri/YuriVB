@@ -39,7 +39,7 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.9.1"
 
 from PySide6.QtCore import QObject, QPoint, QRegularExpression, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPalette,
@@ -148,6 +148,8 @@ DEFAULTS = {
     "stt_live_text": True,               # update that text live while you're still talking
     "stt_toggle_hotkey": "",
     "stt_vr_ptt": True,                  # SteamVR controller button as push-to-talk (bound in SteamVR)
+    "stt_echo_filter": True,             # take headset / game sound out of the mic (echo cancellation)
+    "stt_echo_device": "",               # the output whose sound is filtered out; "" = Windows default output
     "stt_show_first": False,             # show recognised text in the pop-out before speaking
     "stt_cues": True,
     "stt_words": "",
@@ -1157,6 +1159,146 @@ def level_db(x) -> float:
     return 20.0 * math.log10(rms) if rms > 1e-5 else -100.0
 
 
+class EchoFilter:
+    """Takes what's playing in your headset (or speakers) out of the microphone: echo cancellation.
+
+    A thread records the output device through WASAPI loopback (the `soundcard` package) and feeds it to
+    WebRTC's echo canceller (AEC3, from the `livekit` package). Each 10 ms of mic audio then goes through
+    the canceller, so game sound, other players' voices and YuriVB's own voice that leak from the headset
+    into the mic are removed before auto listening or Whisper hear them. With "" as the device it follows
+    the Windows default output, which SteamVR switches to the headset.
+    """
+
+    SR = 48000
+    BLOCK = 480                     # 10 ms: the only frame size the canceller accepts
+
+    def __init__(self):
+        self.device = ""
+        self.state = "off"          # off / on / no_package / error
+        self.error = ""
+        self.loop_name = ""         # the output device being listened to
+        self._apm = None
+        self._rtc = None
+        self._lock = threading.Lock()
+        self._pending = np.zeros(0, np.float32) if np is not None else None
+        self._stop = threading.Event()
+        self._thread = None
+
+    @property
+    def active(self) -> bool:
+        return self._apm is not None
+
+    def start(self, device: str = "") -> bool:
+        """Start filtering. Returns False (with state and error set) if it can't run here."""
+        self.stop()
+        self.device = device or ""
+        try:
+            from livekit import rtc
+            import soundcard   # noqa: F401  (checked here; used in the loopback thread)
+        except Exception as e:
+            log(f"echo filter unavailable: {e}")
+            self.state, self.error = "no_package", str(e)
+            return False
+        try:
+            self._rtc = rtc
+            self._apm = rtc.AudioProcessingModule(echo_cancellation=True, high_pass_filter=True)
+        except Exception as e:
+            log(traceback.format_exc())
+            self._apm = None
+            self.state, self.error = "error", str(e)
+            return False
+        self._pending = np.zeros(0, np.float32)
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loopback, daemon=True, name="EchoLoopback")
+        self._thread.start()
+        self.state, self.error = "on", ""
+        return True
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        self._thread = None
+        with self._lock:
+            self._apm = None
+        self.loop_name = ""
+        if self.state == "on":
+            self.state = "off"
+
+    def _frame(self, block):
+        pcm = (np.clip(block, -1.0, 1.0) * 32767.0).astype(np.int16)
+        return self._rtc.AudioFrame(pcm.tobytes(), self.SR, 1, self.BLOCK)
+
+    def process(self, data):
+        """Mic audio (48 kHz mono float32) in, the same with the headset sound taken out. Any block size."""
+        apm = self._apm
+        if apm is None:
+            return data
+        buf = np.concatenate((self._pending, data)) if len(self._pending) else data
+        n = (len(buf) // self.BLOCK) * self.BLOCK
+        out = np.empty(n, np.float32)
+        try:
+            for i in range(0, n, self.BLOCK):
+                frame = self._frame(buf[i:i + self.BLOCK])
+                apm.set_stream_delay_ms(0)   # AEC3 finds the real delay itself (tested up to 400 ms)
+                apm.process_stream(frame)
+                out[i:i + self.BLOCK] = np.frombuffer(bytes(frame.data), np.int16) / 32768.0
+        except Exception as e:
+            log(f"echo filter: {e}")
+            self._apm = None   # fail open: the mic keeps working without the filter
+            self.state, self.error = "error", str(e)
+            return data
+        self._pending = buf[n:].copy()
+        return out
+
+    def _pick_loopback(self, sc):
+        """The loopback 'microphone' for the chosen output device (or the current default output)."""
+        if self.device:
+            speakers = sc.all_speakers()
+            want = self.device.lower()
+            spk = next((s for s in speakers if s.name.lower() == want), None) or \
+                next((s for s in speakers if want in s.name.lower() or s.name.lower().startswith(want)), None)
+            if spk is None:
+                log(f"echo filter: output '{self.device}' not found, using the default output")
+                spk = sc.default_speaker()
+        else:
+            spk = sc.default_speaker()
+        for m in sc.all_microphones(include_loopback=True):
+            if getattr(m, "isloopback", False) and m.id == spk.id:
+                return spk, m
+        return spk, sc.get_microphone(spk.id, include_loopback=True)
+
+    def _loopback(self):
+        try:
+            import soundcard as sc
+        except Exception as e:
+            log(f"echo filter loopback: {e}")
+            return
+        while not self._stop.is_set():
+            try:
+                spk, mic = self._pick_loopback(sc)
+                self.loop_name = spk.name
+                log(f"echo filter: listening to {spk.name}")
+                with mic.recorder(samplerate=self.SR, channels=2, blocksize=self.BLOCK) as rec:
+                    checks = 0
+                    while not self._stop.is_set():
+                        block = rec.record(numframes=self.BLOCK)
+                        mono = block.mean(axis=1).astype(np.float32) if block.ndim == 2 else block
+                        apm = self._apm
+                        if apm is None:
+                            return
+                        apm.process_reverse_stream(self._frame(mono))
+                        checks += 1
+                        if not self.device and checks >= 200:   # every 2 s: did the default output change?
+                            checks = 0
+                            if sc.default_speaker().id != spk.id:
+                                log("echo filter: default output changed")
+                                break
+            except Exception as e:
+                log(f"echo filter loopback: {e}")
+                self._stop.wait(3)
+
+
 class MicRecorder:
     """Keeps the microphone open while voice input is on, with a short pre-roll so first words aren't cut.
 
@@ -1189,6 +1331,7 @@ class MicRecorder:
         self.silence_s = 1.0
         self.is_paused = lambda: False   # auto listening doesn't start while this returns True
         self.listener = None
+        self.echo = None                 # EchoFilter, when the headset sound filter is on
         self._reset_vad()
 
     def _reset_vad(self):
@@ -1198,10 +1341,24 @@ class MicRecorder:
         self._quiet = 0.0       # quiet since the last sound, during a take
         self._take_len = 0.0
 
-    def open(self, device_name: str):
+    def open(self, device_name: str, echo: "EchoFilter | None" = None):
         self.close()
         idx = device_index(device_name, "input")
         info = sd.query_devices(idx) if idx is not None else sd.query_devices(kind="input")
+        self.echo = echo if echo is not None and echo.active else None
+        if self.echo is not None:
+            try:   # the echo canceller works at 48 kHz in 10 ms blocks (DirectSound converts the rate)
+                self.sr = EchoFilter.SR
+                self.stream = sd.InputStream(device=idx, channels=1, samplerate=self.sr, dtype="float32",
+                                             blocksize=EchoFilter.BLOCK, callback=self._callback)
+                self.stream.start()
+                return
+            except Exception as e:
+                log(f"mic at 48 kHz for the echo filter failed, opening without it: {e}")
+                self.echo.stop()
+                self.echo.state, self.echo.error = "error", f"the microphone can't record at 48 kHz ({e})"
+                self.echo = None
+                self.stream = None
         self.sr = int(info["default_samplerate"]) or 48000
         self.stream = sd.InputStream(device=idx, channels=1, samplerate=self.sr, dtype="float32",
                                      callback=self._callback)
@@ -1209,6 +1366,10 @@ class MicRecorder:
 
     def _callback(self, indata, frames, t, status):
         data = indata[:, 0].copy()
+        if self.echo is not None:
+            data = self.echo.process(data)
+            if not len(data):
+                return
         event = self.process(data)
         if event is not None and self.listener is not None:
             try:
@@ -1328,6 +1489,7 @@ class MicRecorder:
             except Exception:
                 pass
         self.stream = None
+        self.echo = None
 
 
 class SpeechToText(threading.Thread):
@@ -2439,6 +2601,7 @@ class MainWindow(QWidget):
         self.worker = SpeechWorker(self)
         self.worker.start()
         self.recorder = MicRecorder()
+        self.echo = EchoFilter()
         self.stt = SpeechToText(self)
         self.stt.start()
         self.stt_state = "off"
@@ -2739,6 +2902,7 @@ class MainWindow(QWidget):
         self._unhook_ptt()
         self.vr.set_wanted(False)
         self.recorder.close()
+        self.echo.stop()
         self.passthrough.stop()
         self.worker.stop()
         self.worker.player.reset()
@@ -2959,9 +3123,10 @@ class MainWindow(QWidget):
                 self.set_status("Voice input needs: " + ", ".join(MISSING))
                 return
             try:
-                self.recorder.open(self.cfg["input_device"])
+                self._open_mic()
             except Exception as e:
                 log(traceback.format_exc())
+                self.echo.stop()
                 self._show_stt_state("error", f"Couldn't open the microphone: {e}")
                 return
             self.cfg["stt_enabled"] = True
@@ -2976,6 +3141,8 @@ class MainWindow(QWidget):
             self._unhook_ptt()
             self._apply_vr()
             self.recorder.close()
+            self.echo.stop()
+            self._show_echo_state()
             self.stt.unload()
             self._show_stt_state("off", "Voice input off")
         self.save_later()
@@ -3199,6 +3366,7 @@ class MainWindow(QWidget):
         self.vad_meter.setValue(int(max(-80, min(0, lvl))))
         over = lvl >= self.cfg["stt_vad_db"]
         self.vad_level.setText(f"{lvl:.0f} dB  {'● talking' if over else ''}" if live else "mic off")
+        self._show_echo_state()
 
     def _cue(self, which: int):
         if not (self.cfg["stt_cues"] and self._cues is not None):
@@ -3322,11 +3490,54 @@ class MainWindow(QWidget):
         self._apply_passthrough()
         if self.cfg["stt_enabled"]:
             try:
-                self.recorder.open(self.cfg["input_device"])
+                self._open_mic()
                 self.set_status("Voice input now uses the new microphone")
             except Exception as e:
                 log(traceback.format_exc())
                 self._show_stt_state("error", f"Couldn't open the microphone: {e}")
+
+    # ---------------------------------------------------------------- headset sound filter (echo cancellation)
+    def _open_mic(self):
+        """Open the microphone for voice input, with the headset sound filter when it's on."""
+        if self.cfg["stt_echo_filter"] and np is not None:
+            self.echo.start(self.cfg["stt_echo_device"])
+        else:
+            self.echo.stop()
+            self.echo.state = "off"
+        self.recorder.open(self.cfg["input_device"], self.echo)
+        self._show_echo_state()
+
+    def _echo_changed(self):
+        if self.cfg["stt_enabled"]:
+            try:
+                self._open_mic()
+            except Exception as e:
+                log(traceback.format_exc())
+                self.echo.stop()
+                self._show_stt_state("error", f"Couldn't open the microphone: {e}")
+                return
+            if self.echo.state == "on":
+                self.set_status("Headset sound filter on")
+        self._show_echo_state()
+
+    def _show_echo_state(self):
+        if not hasattr(self, "echo_info"):
+            return
+        e = self.echo
+        if not self.cfg["stt_echo_filter"]:
+            text = "Off"
+        elif not self.cfg["stt_enabled"]:
+            text = "Starts when voice input is on"
+        elif e.state == "on":
+            text = f"On - removing what's playing on {e.loop_name}" if e.loop_name else "On"
+        elif e.state == "no_package":
+            text = "The filter is missing from this copy of YuriVB - reinstall it to get the filter"
+        elif e.state == "error":
+            text = f"Not working: {e.error}" if e.error else "Not working - see yurivb.log"
+        else:
+            text = "Off"
+        if self.echo_info.text() != text:
+            self.echo_info.setText(text)
 
     def _restart_stt(self):
         if self.cfg["stt_enabled"]:
@@ -3392,7 +3603,7 @@ class MainWindow(QWidget):
         h.addWidget(lab)
         return w
 
-    def _device_combo(self, key, kind, none_label, after=None):
+    def _device_combo(self, key, kind, none_label, after=None, reset_player=True):
         cb = QComboBox()
         cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         cb.setMinimumContentsLength(20)
@@ -3413,7 +3624,7 @@ class MainWindow(QWidget):
         def changed(i):
             self.cfg[key] = cb.itemData(i) or ""
             self.save_later()
-            if kind == "output":
+            if kind == "output" and reset_player:
                 self.worker.player.reset_requested = True
             if after:
                 after()
@@ -4149,6 +4360,27 @@ class MainWindow(QWidget):
         st.row("Stop after quiet", self._slider("stt_vad_silence_ms", 300, 3000, " ms",
                                                 after=self._apply_auto_settings),
                "How long a pause ends what you're saying. 1000 ms = 1 second.")
+        echo = QWidget()
+        el = QVBoxLayout(echo)
+        el.setContentsMargins(0, 0, 0, 0)
+        el.setSpacing(6)
+        el.addWidget(self._check("stt_echo_filter", "Filter out game and headset sound, so voice input only hears me",
+                                 after=self._echo_changed))
+        erow = QHBoxLayout()
+        erow.addWidget(QLabel("Sound to filter out:"))
+        erow.addWidget(self._device_combo("stt_echo_device", "output", "Default output (follows SteamVR)",
+                                          after=self._echo_changed, reset_player=False), 1)
+        el.addLayout(erow)
+        self.echo_info = QLabel()
+        self.echo_info.setObjectName("muted")
+        self.echo_info.setWordWrap(True)
+        el.addWidget(self.echo_info)
+        st.row("Headset sound filter", echo, "Stops the mic picking up what you hear: game sound, other people's "
+                                             "voices and YuriVB itself leaking from your headset or speakers. It "
+                                             "listens to that output and takes the same sound out of the mic, like "
+                                             "Discord's echo cancellation. Pick your headset if it isn't the Windows "
+                                             "default output.")
+        self._show_echo_state()
         st.row(None, self._check("stt_auto_pause_speaking", "Don't auto listen while YuriVB is speaking "
                                                             "(stops it hearing itself through speakers)"))
         st.row("On / off hotkey", self._line("stt_toggle_hotkey", placeholder="optional, e.g. ctrl+alt+m"),

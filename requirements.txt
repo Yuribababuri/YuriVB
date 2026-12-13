@@ -4,6 +4,8 @@ sounddevice
 soundfile
 keyboard
 openvr
+livekit
+soundcard
 pywin32
 faster-whisper
 pyinstaller

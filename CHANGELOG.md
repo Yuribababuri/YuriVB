@@ -4,6 +4,12 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.9.1
+
+### Added
+- **Headset sound filter for voice input.** Voice input no longer picks up what's playing in your headset or speakers: game sound, other people's voices, music, or YuriVB itself. YuriVB listens to what your PC is playing and takes that same sound out of your microphone, like Discord's echo cancellation. Your own voice and whispers still come through.
+- It's on by default. Find it under **Voice → Headset sound filter**. It follows your Windows default output, which SteamVR switches to your headset. If your headset sound goes somewhere else, pick that device under **Sound to filter out**.
+
 ## 1.9.0
 
 ### Added
