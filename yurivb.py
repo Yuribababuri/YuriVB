@@ -39,10 +39,11 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.9.1"
+APP_VERSION = "1.9.2"
 
 from PySide6.QtCore import QObject, QPoint, QRegularExpression, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPalette,
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPainter,
+                           QPalette,
                            QRegularExpressionValidator)
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog,
                                QInputDialog, QListWidgetItem, QMenu, QMessageBox, QStyle,
@@ -148,6 +149,7 @@ DEFAULTS = {
     "stt_live_text": True,               # update that text live while you're still talking
     "stt_toggle_hotkey": "",
     "stt_vr_ptt": True,                  # SteamVR controller button as push-to-talk (bound in SteamVR)
+    "stt_vr_captions": True,             # show what you say at the bottom of the VR view (SteamVR overlay)
     "stt_echo_filter": True,             # take headset / game sound out of the mic (echo cancellation)
     "stt_echo_device": "",               # the output whose sound is filtered out; "" = Windows default output
     "stt_show_first": False,             # show recognised text in the pop-out before speaking
@@ -1682,6 +1684,40 @@ VR_STATUS_TEXT = {
 }
 
 
+def render_vr_caption(text: str, live: bool = False, width: int = 1000):
+    """Draw a caption as RGBA pixels for the SteamVR overlay: up to 3 lines on a dark rounded box."""
+    max_lines, pad = 3, 28
+    font = QFont()
+    font.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Arial"])
+    font.setPixelSize(40)
+    font.setItalic(live)
+    fm = QFontMetrics(font)
+    inner = width - 2 * pad
+    flags = int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap)
+    words = text.split()
+    while len(words) > 1:   # long text: keep the newest words, like live subtitles
+        r = fm.boundingRect(0, 0, inner, 10000, flags, text)
+        if round(r.height() / fm.lineSpacing()) <= max_lines:
+            break
+        words = words[1:]
+        text = "… " + " ".join(words)
+    r = fm.boundingRect(0, 0, inner, 10000, flags, text)
+    height = min(r.height(), fm.height() + fm.lineSpacing() * (max_lines - 1)) + 2 * pad
+    img = QImage(width, height, QImage.Format.Format_RGBA8888)
+    img.fill(QColor(0, 0, 0, 0))
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(12, 12, 18, 205))
+    p.drawRoundedRect(0, 0, width, height, 26, 26)
+    p.setFont(font)
+    p.setPen(QColor(200, 200, 210) if live else QColor(255, 255, 255))
+    p.drawText(pad, pad, inner, height - 2 * pad, flags, text)
+    p.end()
+    return bytes(img.constBits())[:width * height * 4], width, height
+
+
 class SteamVRInput(threading.Thread):
     """Reads YuriVB's "Push to talk" action from SteamVR, so any VR controller button can be push-to-talk.
 
@@ -1701,6 +1737,9 @@ class SteamVRInput(threading.Thread):
         self._wake = threading.Event()
         self._open_bindings = False
         self._ovr = None
+        self._caption = None              # (rgba bytes, width, height) for the VR caption, or None = hidden
+        self._caption_dirty = False
+        self._caption_lock = threading.Lock()
 
     # called from the UI thread
     def set_wanted(self, on: bool):
@@ -1710,6 +1749,57 @@ class SteamVRInput(threading.Thread):
 
     def open_bindings(self):
         self._open_bindings = True
+
+    def set_caption(self, image):
+        """image: (rgba bytes, width, height) to show at the bottom of the VR view, or None to hide it."""
+        with self._caption_lock:
+            self._caption = image
+            self._caption_dirty = True
+
+    # Caption overlay placement, relative to the headset: below eye level, tilted up to face you
+    CAPTION_DISTANCE = 1.2     # metres in front
+    CAPTION_DROP = 0.42        # metres below eye level
+    CAPTION_WIDTH = 1.0        # metres wide
+
+    def _make_caption_overlay(self, ovr):
+        try:
+            overlay = ovr.VROverlay()
+            handle = overlay.createOverlay("yurivb.captions", "YuriVB captions")
+            overlay.setOverlayWidthInMeters(handle, self.CAPTION_WIDTH)
+            tilt = math.atan2(self.CAPTION_DROP, self.CAPTION_DISTANCE)
+            c, s = math.cos(tilt), math.sin(tilt)
+            m = ovr.HmdMatrix34_t()
+            rows = ((1.0, 0.0, 0.0, 0.0),
+                    (0.0, c, s, -self.CAPTION_DROP),
+                    (0.0, -s, c, -self.CAPTION_DISTANCE))
+            for i, row in enumerate(rows):
+                for j, v in enumerate(row):
+                    m.m[i][j] = v
+            overlay.setOverlayTransformTrackedDeviceRelative(handle, ovr.k_unTrackedDeviceIndex_Hmd, m)
+            overlay.hideOverlay(handle)
+            with self._caption_lock:
+                self._caption_dirty = True     # show the current caption, if any
+            return overlay, handle
+        except Exception as e:
+            log(f"SteamVR caption overlay unavailable: {e}")
+            return None, None
+
+    def _update_caption(self, overlay, handle):
+        with self._caption_lock:
+            if not self._caption_dirty:
+                return
+            self._caption_dirty = False
+            image = self._caption
+        try:
+            if image is None:
+                overlay.hideOverlay(handle)
+                return
+            data, w, h = image
+            buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+            overlay.setOverlayRaw(handle, buf, w, h, 4)
+            overlay.showOverlay(handle)
+        except Exception as e:
+            log(f"SteamVR caption: {e}")
 
     def _set_state(self, state: str):
         if state != self.state:
@@ -1794,6 +1884,7 @@ class SteamVRInput(threading.Thread):
         system = ovr.VRSystem()
         event = ovr.VREvent_t()
         down = False
+        overlay, caption_handle = self._make_caption_overlay(ovr)
         self._set_state("connected")
         try:
             while self._wanted:
@@ -1808,6 +1899,8 @@ class SteamVRInput(threading.Thread):
                         vr_input.openBindingUI(VR_APP_KEY, action_set, ovr.k_ulInvalidInputValueHandle, True)
                     except Exception as e:
                         log(f"openBindingUI: {e}")
+                if overlay is not None:
+                    self._update_caption(overlay, caption_handle)
                 vr_input.updateActionState(sets)
                 data = vr_input.getDigitalActionData(ptt, ovr.k_ulInvalidInputValueHandle)
                 now = bool(data.bActive and data.bState)
@@ -2459,6 +2552,7 @@ class Popout(QWidget):
 
     def set_caption(self, text: str, live: bool = False, hide_after: float = 0):
         """Show what voice input heard. Pops up without taking focus if the pop-out isn't open."""
+        self.main.vr_caption(text, live)
         self.caption.setText(text)
         self.caption.setProperty("live", live)
         self.caption.style().unpolish(self.caption)
@@ -2479,6 +2573,7 @@ class Popout(QWidget):
             self._cap_timer.stop()
 
     def _caption_timeout(self):
+        self.main.vr_caption("")
         if self.passive:
             self.hide_pop()
         else:
@@ -3232,6 +3327,8 @@ class MainWindow(QWidget):
 
     # SteamVR controller button: runs on the SteamVR thread, like the keyboard hook
     def _vr_button(self, down: bool):
+        if down and not self.cfg["stt_vr_ptt"]:
+            return
         style = self.cfg["stt_ptt_style"]
         if down:
             if style == "toggle":
@@ -3242,14 +3339,28 @@ class MainWindow(QWidget):
             self._listen_stop("vr")
 
     def _apply_vr(self):
-        self.vr.set_wanted(bool(self.cfg["stt_enabled"] and self.cfg["stt_vr_ptt"]))
+        use = self.cfg["stt_vr_ptt"] or (self.cfg["stt_vr_captions"] and self.cfg["stt_popout_text"])
+        self.vr.set_wanted(bool(self.cfg["stt_enabled"] and use))
+        if not self.cfg["stt_vr_captions"]:
+            self.vr.set_caption(None)
         self._show_vr_state(self.vr.state)
+
+    def vr_caption(self, text: str, live: bool = False):
+        """Mirror the pop-out caption into VR, as an overlay at the bottom of the view."""
+        if not text or not self.cfg["stt_vr_captions"] or self.vr.state != "connected":
+            self.vr.set_caption(None)
+            return
+        try:
+            self.vr.set_caption(render_vr_caption(text, live))
+        except Exception as e:
+            log(f"VR caption render: {e}")
 
     def _show_vr_state(self, state: str):
         if not hasattr(self, "vr_info"):
             return
         if state == "off":
-            text = ("Off" if not self.cfg["stt_vr_ptt"] else "Starts when voice input is on")
+            text = ("Off" if not (self.cfg["stt_vr_ptt"] or self.cfg["stt_vr_captions"])
+                    else "Starts when voice input is on")
         else:
             text = VR_STATUS_TEXT.get(state, state)
         self.vr_info.setText(text)
@@ -4308,6 +4419,10 @@ class MainWindow(QWidget):
                                        "Manage Controller Bindings > YuriVB. Needs SteamVR running; the keyboard key "
                                        "keeps working too.")
         self._show_vr_state(self.vr.state)
+        st.row("VR captions", self._check("stt_vr_captions", "Show what I say at the bottom of my VR view (SteamVR)",
+                                          after=self._apply_vr),
+               "The same text as the pop-out, floating just below your eye line and following your head. Needs "
+               "'Show what I say in the pop-out' on and SteamVR running.")
 
         self.auto_check = QCheckBox("Auto listen: start when I talk, stop when I pause")
         self.auto_check.setChecked(bool(self.cfg["stt_auto"]))
@@ -4388,7 +4503,7 @@ class MainWindow(QWidget):
         st.row("Words to know", self._line("stt_words", placeholder="e.g. Yuri, VRChat, Beat Saber"),
                "Names and game words that should be spelled correctly, separated by commas.")
         st.row(None, self._check("stt_popout_text", "Show what I say in the pop-out (it appears without taking "
-                                                    "focus from your game)"))
+                                                    "focus from your game)", after=self._apply_vr))
         st.row(None, self._check("stt_live_text", "Update that text live while I'm still talking (uses more of the "
                                                   "graphics card or processor; turn off if VR stutters)"))
         st.row(None, self._check("stt_show_first", "Show the text in the pop-out first, and speak it when I press "

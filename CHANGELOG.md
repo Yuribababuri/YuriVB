@@ -4,6 +4,12 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.9.2
+
+### Added
+- **Captions in VR.** What you say now shows at the bottom of your VR view while SteamVR is running: grey while you're still talking, then white while it's spoken. It floats just below your eye line, follows your head, and hides itself a few seconds later, the same as the pop-out on your monitor.
+- Turn it on or off under **Voice → VR captions**. It uses the same text as the pop-out, so **Show what I say in the pop-out** needs to be on too.
+
 ## 1.9.1
 
 ### Added
