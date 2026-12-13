@@ -39,7 +39,7 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.9.2"
+APP_VERSION = "1.9.3"
 
 from PySide6.QtCore import QObject, QPoint, QRegularExpression, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPainter,
@@ -1674,6 +1674,7 @@ class Hotkeys:
 # --------------------------------------------------------------------------- SteamVR controller input
 
 VR_APP_KEY = "yurivb.app"
+VR_CAPTION_DIR = os.path.join(APP_DIR, "vr")
 VR_STATUS_TEXT = {
     "off": "Off",
     "no_openvr": "The SteamVR part of YuriVB is missing (openvr package) - reinstall YuriVB",
@@ -1740,6 +1741,7 @@ class SteamVRInput(threading.Thread):
         self._caption = None              # (rgba bytes, width, height) for the VR caption, or None = hidden
         self._caption_dirty = False
         self._caption_lock = threading.Lock()
+        self._caption_errors = set()      # caption error kinds already logged (so the log isn't flooded)
 
     # called from the UI thread
     def set_wanted(self, on: bool):
@@ -1751,7 +1753,7 @@ class SteamVRInput(threading.Thread):
         self._open_bindings = True
 
     def set_caption(self, image):
-        """image: (rgba bytes, width, height) to show at the bottom of the VR view, or None to hide it."""
+        """image: (rgba bytes, width, height, png path) to show at the bottom of the VR view, or None to hide."""
         with self._caption_lock:
             self._caption = image
             self._caption_dirty = True
@@ -1794,12 +1796,24 @@ class SteamVRInput(threading.Thread):
             if image is None:
                 overlay.hideOverlay(handle)
                 return
-            data, w, h = image
-            buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
-            overlay.setOverlayRaw(handle, buf, w, h, 4)
+            data, w, h, path = image
+            try:
+                # From a file: SteamVR loads the picture itself. setOverlayRaw (raw pixels) stopped working for
+                # good once Piper had spoken in 1.9.2, so it's only the fallback now.
+                overlay.setOverlayFromFile(handle, path)
+            except Exception as e:
+                self._caption_error("file", e)
+                buf = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+                overlay.setOverlayRaw(handle, buf, w, h, 4)
             overlay.showOverlay(handle)
         except Exception as e:
-            log(f"SteamVR caption: {e}")
+            self._caption_error("raw", e)
+
+    def _caption_error(self, how: str, e: Exception):
+        kind = f"{how}: {type(e).__name__} {e}".strip()
+        if kind not in self._caption_errors:
+            self._caption_errors.add(kind)
+            log(f"SteamVR caption failed ({kind})")
 
     def _set_state(self, state: str):
         if state != self.state:
@@ -3351,9 +3365,21 @@ class MainWindow(QWidget):
             self.vr.set_caption(None)
             return
         try:
-            self.vr.set_caption(render_vr_caption(text, live))
+            data, w, h = render_vr_caption(text, live)
+            # A new file name each time, so SteamVR can't show a cached older picture or read one mid-write.
+            # Only the last few are kept.
+            n = self._vr_cap_n = getattr(self, "_vr_cap_n", 0) + 1
+            os.makedirs(VR_CAPTION_DIR, exist_ok=True)
+            path = os.path.join(VR_CAPTION_DIR, f"caption{n % 1000}.png")
+            try:
+                os.remove(os.path.join(VR_CAPTION_DIR, f"caption{(n - 5) % 1000}.png"))
+            except OSError:
+                pass
+            if not QImage(data, w, h, QImage.Format.Format_RGBA8888).save(path, "PNG"):
+                raise OSError(f"couldn't save {path}")
+            self.vr.set_caption((data, w, h, path))
         except Exception as e:
-            log(f"VR caption render: {e}")
+            log(f"VR caption render: {type(e).__name__} {e}")
 
     def _show_vr_state(self, state: str):
         if not hasattr(self, "vr_info"):

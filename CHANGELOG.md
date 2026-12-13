@@ -4,6 +4,11 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.9.3
+
+### Fixed
+- **Captions in VR now keep working in Idle mode.** Once a Piper voice had spoken, SteamVR stopped accepting new captions, so the caption box vanished from VR. YuriVB now hands each caption to SteamVR as a small picture file, which avoids the problem.
+
 ## 1.9.2
 
 ### Added
