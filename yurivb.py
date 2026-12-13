@@ -39,11 +39,11 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.9.3"
+APP_VERSION = "1.9.4"
 
-from PySide6.QtCore import QObject, QPoint, QRegularExpression, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPoint, QRectF, QRegularExpression, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPainter,
-                           QPalette,
+                           QPalette, QPen,
                            QRegularExpressionValidator)
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog,
                                QInputDialog, QListWidgetItem, QMenu, QMessageBox, QStyle,
@@ -1685,11 +1685,18 @@ VR_STATUS_TEXT = {
 }
 
 
-def render_vr_caption(text: str, live: bool = False, width: int = 1000):
-    """Draw a caption as RGBA pixels for the SteamVR overlay: up to 3 lines on a dark rounded box."""
-    max_lines, pad = 3, 28
+def render_vr_caption(text: str, live: bool = False, theme: dict | None = None, opacity: int = 80,
+                      width: int = 1000):
+    """Draw a caption as RGBA pixels for the SteamVR overlay, up to 3 lines, styled like the pop-out:
+    the theme's card colour (at the pop-out's opacity, but never so see-through it's hard to read in VR),
+    an accent outline, and the theme's text colours and font."""
+    t = theme or {}
+    card, accent = t.get("card", "#1b1b22"), t.get("accent", "#7c5cff")
+    fg = t.get("muted", "#c8c8d2") if live else t.get("text", "#ffffff")
+    alpha = max(190, min(255, int(opacity * 2.55)))
+    max_lines, pad, border = 3, 30, 4
     font = QFont()
-    font.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Arial"])
+    font.setFamilies(([t["font"]] if t.get("font") else []) + ["Segoe UI Variable Text", "Segoe UI", "Arial"])
     font.setPixelSize(40)
     font.setItalic(live)
     fm = QFontMetrics(font)
@@ -1709,11 +1716,17 @@ def render_vr_caption(text: str, live: bool = False, width: int = 1000):
     p = QPainter(img)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(12, 12, 18, 205))
-    p.drawRoundedRect(0, 0, width, height, 26, 26)
+    edge = QColor(accent)
+    edge.setAlpha(230)
+    fill = QColor(card)
+    fill.setAlpha(alpha)
+    pen = QPen(edge, border)
+    p.setPen(pen)
+    p.setBrush(fill)
+    half = border / 2
+    p.drawRoundedRect(QRectF(half, half, width - border, height - border), 26, 26)
     p.setFont(font)
-    p.setPen(QColor(200, 200, 210) if live else QColor(255, 255, 255))
+    p.setPen(QColor(fg))
     p.drawText(pad, pad, inner, height - 2 * pad, flags, text)
     p.end()
     return bytes(img.constBits())[:width * height * 4], width, height
@@ -3365,7 +3378,7 @@ class MainWindow(QWidget):
             self.vr.set_caption(None)
             return
         try:
-            data, w, h = render_vr_caption(text, live)
+            data, w, h = render_vr_caption(text, live, self.theme, self.cfg["popout_opacity"])
             # A new file name each time, so SteamVR can't show a cached older picture or read one mid-write.
             # Only the last few are kept.
             n = self._vr_cap_n = getattr(self, "_vr_cap_n", 0) + 1

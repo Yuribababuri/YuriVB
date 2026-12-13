@@ -3,7 +3,7 @@
 
 #define AppName "YuriVB"
 #ifndef AppVersion
-  #define AppVersion "1.9.3"
+  #define AppVersion "1.9.4"
 #endif
 #define AppExe "YuriVB.exe"
 

@@ -4,6 +4,11 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.9.4
+
+### Changed
+- **The VR caption now matches your theme.** It uses the same colours, outline and font as the pop-out, so it changes with your theme, including the secret ones. If your pop-out is very see-through, the VR caption stays a little more solid so it's easy to read in the headset.
+
 ## 1.9.3
 
 ### Fixed
