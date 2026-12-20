@@ -4,6 +4,12 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.9.6
+
+### Added
+- **Kokoro, a more natural offline AI voice.** Choose **Kokoro (local)** in the Voice tab for voices that sound much more human than Piper, still free and with no internet needed. Pick **Bella** for a cute, lively voice, or one of the others, and slide **Speed** to make her bouncier.
+- Get the voice from the **YuriVB Bella voice pack**: unzip it, click **Browse**, and pick `kokoro-v1.0.onnx`.
+
 ## 1.9.5
 
 ### Added

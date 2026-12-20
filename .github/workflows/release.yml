@@ -69,7 +69,7 @@ jobs:
           pyinstaller --noconfirm --onedir --windowed --uac-admin --name YuriVB --icon yurivb.ico
           --add-data "yurivb.ico;." --add-data "CHANGELOG.md;." --add-data "steamvr;steamvr" --hidden-import PySide6.QtSvg --hidden-import soundfile
           --collect-all faster_whisper --collect-all ctranslate2 --collect-all av --collect-all openvr --collect-all livekit.rtc --collect-all soundcard --exclude-module tkinter
-          --collect-all piper --collect-all piper_tts --collect-all onnxruntime
+          --collect-all piper --collect-all piper_tts --collect-all onnxruntime --collect-all kokoro_onnx --collect-all espeakng_loader --collect-all phonemizer
           --hidden-import pythoncom --hidden-import pywintypes --hidden-import win32com.client
           yurivb.py
 

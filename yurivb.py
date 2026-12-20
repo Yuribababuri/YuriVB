@@ -39,7 +39,7 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.9.5"
+APP_VERSION = "1.9.6"
 
 from PySide6.QtCore import QObject, QPoint, QRectF, QRegularExpression, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPainter,
@@ -96,7 +96,13 @@ except Exception:
 
 # --------------------------------------------------------------------------- settings
 
-AI_ENGINES = ["ElevenLabs", "OpenAI", "Piper (local)"]
+AI_ENGINES = ["ElevenLabs", "OpenAI", "Piper (local)", "Kokoro (local)"]
+# Kokoro voices: (id, label). The first letter of the id is the accent: a = American, b = British.
+KOKORO_VOICES = [("af_bella", "Bella - cute and lively (American)"), ("af_heart", "Heart - warm (American)"),
+                 ("af_sky", "Sky - soft (American)"), ("af_nicole", "Nicole - whispery (American)"),
+                 ("af_nova", "Nova (American)"), ("af_sarah", "Sarah (American)"),
+                 ("bf_emma", "Emma (British)"), ("bf_isabella", "Isabella (British)"),
+                 ("am_adam", "Adam (American, male)"), ("bm_george", "George (British, male)")]
 OPENAI_VOICES = ["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"]
 
 DEFAULTS = {
@@ -112,6 +118,9 @@ DEFAULTS = {
     "openai_model": "gpt-4o-mini-tts",
     "openai_style": "Speak like a calm, gravelly narrator with a dry sense of humour.",
     "piper_model": "",
+    "kokoro_model": "",                  # kokoro-v1.0.onnx; voices-v1.0.bin sits next to it
+    "kokoro_voice": "af_bella",
+    "kokoro_speed": 1.08,
     "output_device": "",                 # "" = system default
     "monitor_device": "",                # "" = off
     "input_device": "",                  # "" = system default
@@ -796,8 +805,39 @@ class PiperEngine:
         return read_wav(buf)
 
 
+class KokoroEngine:
+    """Kokoro: a free offline voice engine that sounds more natural than Piper."""
+
+    def __init__(self):
+        self.path, self.kokoro = None, None
+
+    @staticmethod
+    def voices_file(model_path: str) -> str:
+        folder = os.path.dirname(model_path)
+        for name in ("voices-v1.0.bin", "voices.bin"):
+            if os.path.isfile(os.path.join(folder, name)):
+                return os.path.join(folder, name)
+        raise RuntimeError("Keep voices-v1.0.bin in the same folder as the Kokoro model.")
+
+    def synth(self, text: str, cfg: dict):
+        path = cfg["kokoro_model"]
+        if not path or not os.path.isfile(path):
+            raise RuntimeError("Choose the Kokoro model (kokoro-v1.0.onnx) in the Voice tab.")
+        if path != self.path:
+            try:
+                from kokoro_onnx import Kokoro
+            except ImportError:
+                raise RuntimeError("Kokoro isn't in this build. Rebuild with:  build.bat piper") from None
+            self.kokoro, self.path = Kokoro(path, self.voices_file(path)), path
+        voice = (cfg.get("kokoro_voice") or "af_bella").strip()
+        lang = "en-gb" if voice[:1] == "b" else "en-us"
+        speed = min(max(float(cfg.get("kokoro_speed") or 1.0), 0.5), 2.0)
+        audio, sr = self.kokoro.create(text, voice=voice, speed=speed, lang=lang)
+        return np.asarray(audio, dtype=np.float32), sr
+
+
 ENGINE_CLASSES = {"sapi": SapiEngine, "ElevenLabs": ElevenLabsEngine,
-                  "OpenAI": OpenAIEngine, "Piper (local)": PiperEngine}
+                  "OpenAI": OpenAIEngine, "Piper (local)": PiperEngine, "Kokoro (local)": KokoroEngine}
 
 
 class SpeechWorker(threading.Thread):
@@ -5077,7 +5117,38 @@ class MainWindow(QWidget):
         pp.row("Model file", pick, "Free and offline. Download a voice (.onnx + matching .onnx.json) from "
                                    "the Piper voices list and keep both files in the same folder.")
 
-        for w in (el, oa, pp):
+        kk = Card()
+        kk.setStyleSheet("#card { border: none; background: transparent; }")
+        kk.v.setContentsMargins(0, 0, 0, 0)
+        kpick = QWidget()
+        kh = QHBoxLayout(kpick)
+        kh.setContentsMargins(0, 0, 0, 0)
+        kpath = self._line("kokoro_model", placeholder="…\\kokoro-v1.0.onnx")
+        kbrowse = QPushButton("Browse…")
+        kbrowse.clicked.connect(lambda: kpath.setText(
+            QFileDialog.getOpenFileName(self, "Kokoro voice model", "", "Kokoro model (*.onnx)")[0] or kpath.text()))
+        kh.addWidget(kpath, 1)
+        kh.addWidget(kbrowse)
+        kk.row("Model file", kpick, "Free and offline, and more natural than Piper. Unzip the YuriVB Kokoro "
+                                    "voice pack and pick kokoro-v1.0.onnx (keep voices-v1.0.bin next to it).")
+        kv = QComboBox()
+        for vid, label in KOKORO_VOICES:
+            kv.addItem(label, vid)
+        ki = kv.findData(self.cfg["kokoro_voice"])
+        if ki < 0:
+            kv.addItem(self.cfg["kokoro_voice"], self.cfg["kokoro_voice"])
+            ki = kv.count() - 1
+        kv.setCurrentIndex(ki)
+        kv.currentIndexChanged.connect(lambda i: (self.cfg.__setitem__("kokoro_voice", kv.itemData(i)),
+                                                  self.save_later()))
+        kk.row("Voice", kv)
+        ks = QSlider(Qt.Orientation.Horizontal)
+        ks.setRange(70, 140)
+        ks.setValue(int(round(float(self.cfg["kokoro_speed"]) * 100)))
+        ks.valueChanged.connect(lambda n: (self.cfg.__setitem__("kokoro_speed", n / 100), self.save_later()))
+        kk.row("Speed", ks, "Slide right for a faster, bouncier voice.")
+
+        for w in (el, oa, pp, kk):
             stack.addWidget(w)
         stack.setCurrentIndex(max(AI_ENGINES.index(self.cfg["ai_engine"]) if self.cfg["ai_engine"] in AI_ENGINES else 0, 0))
 
