@@ -114,7 +114,7 @@ You can change the global hotkeys in the **Hotkeys** tab. After speaking, the po
    If **Inno Setup** (the free tool that makes the installer) isn't on your PC, the script tries to install it for you.
 3. When it finishes, the `installer` folder opens with **`YuriVB-Setup-<version>.exe`**.
 
-To include the free offline AI voice (Piper), run `build.bat piper` from a command prompt in this folder. The installer will be bigger.
+To include the free offline AI voices (Piper and Kokoro), run `build.bat piper` from a command prompt in this folder. The installer will be bigger.
 
 To run straight from source without installing, run `build.bat` once and then `run.bat` (it doesn't run as admin, so hotkeys may not work in admin games).
 
