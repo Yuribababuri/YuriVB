@@ -4,6 +4,12 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.9.5
+
+### Added
+- **Balanced soundboard volumes.** YuriVB now measures how loud each sound is and plays them all at the same level, so quiet clips are turned up to match the loud ones (and very loud ones are turned down). Loud peaks are smoothed instead of crackling. Each sound's volume slider and the master volume still work on top of that. It's on by default; turn it off under **Soundboard → Options → Balance sound volumes**.
+- **Trim sounds.** Click the scissors button on any sound to cut off the start or end. Drag the handles over the waveform (or type the times), press **Preview** to hear it, then **Save**. The original file isn't changed, so you can always widen it again or click **Use whole sound**.
+
 ## 1.9.4
 
 ### Changed

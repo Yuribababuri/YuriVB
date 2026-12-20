@@ -39,13 +39,14 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.9.4"
+APP_VERSION = "1.9.5"
 
 from PySide6.QtCore import QObject, QPoint, QRectF, QRegularExpression, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPainter,
                            QPalette, QPen,
                            QRegularExpressionValidator)
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
+                               QDoubleSpinBox, QFileDialog,
                                QInputDialog, QListWidgetItem, QMenu, QMessageBox, QStyle,
                                QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider,
@@ -129,8 +130,9 @@ DEFAULTS = {
     "accent_hex": "#7c5cff",
     "unlocked_themes": [],
     "win_geom": None,
-    "sounds": [],                        # [{id, name, path, hotkey, volume}]
+    "sounds": [],                        # [{id, name, path, hotkey, volume, folder, trim_start, trim_end, lufs}]
     "sb_volume": 100,
+    "sb_balance": True,                  # play every sound at the same loudness (quiet ones raised, loud ones lowered)
     "sb_monitor": True,                  # soundboard also plays on the "Also play on" device
     "sb_press_again_stops": False,
     "sb_folders": [],                    # [{id, name}]; a sound's "folder" is a folder id, "" = Unsorted
@@ -309,6 +311,128 @@ def load_audio_file(path: str):
     elif data.shape[1] > 2:
         data = data[:, :2]
     return np.ascontiguousarray(resample(data, sr, 48000)), 48000
+
+
+# ---- soundboard: loudness balancing and trimming
+SB_TARGET_LUFS = -16.0     # every sound is brought to about this loudness when "balance" is on
+SB_MAX_BOOST_DB = 24.0     # quiet sounds are raised by at most this much (so near-silence isn't blown up)
+SB_MAX_CUT_DB = 24.0
+SB_PEAK_CEILING = 0.89     # about -1 dBFS: peaks above this are smoothly held down instead of clipping
+SB_EDGE_FADE_S = 0.005     # tiny fade at trimmed edges, so a cut in mid-sound doesn't click
+
+
+def _k_weighting_power(n_fft: int, sr: int):
+    """|H|^2 of the ITU-R BS.1770 K-weighting filter at each rfft bin (coefficients are for 48 kHz)."""
+    w = 2 * np.pi * np.fft.rfftfreq(n_fft, 1.0 / sr) / sr
+    z1, z2 = np.exp(-1j * w), np.exp(-2j * w)
+    shelf = ((1.53512485958697 - 2.69169618940638 * z1 + 1.19839281085285 * z2)
+             / (1.0 - 1.69065929318241 * z1 + 0.73248077421585 * z2))
+    hp = (1.0 - 2.0 * z1 + z2) / (1.0 - 1.99004745483398 * z1 + 0.99007225036621 * z2)
+    return np.abs(shelf * hp) ** 2
+
+
+def loudness_lufs(data, sr: int):
+    """Integrated loudness (BS.1770-style, gated) of a mono or stereo clip, or None if it's silent."""
+    if data is None or len(data) == 0:
+        return None
+    x = data if data.ndim == 2 else data[:, None]
+    if sr != 48000:
+        x = resample(x, sr, 48000)
+        sr = 48000
+    n = len(x)
+    # Filter in chunks of a few seconds (FFT of the whole clip is slow for long sounds). Each chunk carries
+    # 0.1 s of the audio before it so the filter has settled, and zero padding so its tail doesn't wrap.
+    chunk, pre = 1 << 18, sr // 10
+    n_fft = 1 << int(math.ceil(math.log2(min(n, chunk) + 2 * pre)))
+    mag = np.sqrt(_k_weighting_power(n_fft, sr))
+    power = np.zeros(n, dtype=np.float64)
+    for s in range(0, n, chunk):
+        a = max(0, s - pre)
+        seg = x[a:s + chunk].astype(np.float64)
+        y = np.fft.irfft(np.fft.rfft(seg, n_fft, axis=0) * mag[:, None], n_fft, axis=0)[s - a:len(seg)]
+        power[s:s + len(y)] = (y * y).sum(axis=1)
+    block, step = int(0.4 * sr), int(0.1 * sr)
+    if n <= block:
+        z = np.array([power.mean()])
+    else:
+        csum = np.concatenate(([0.0], np.cumsum(power)))
+        starts = np.arange(0, n - block + 1, step)
+        z = (csum[starts + block] - csum[starts]) / block
+    lk = -0.691 + 10 * np.log10(np.maximum(z, 1e-20))
+    z = z[lk > -70.0]                                        # absolute gate
+    if len(z) == 0:
+        return None
+    rel = -0.691 + 10 * np.log10(z.mean()) - 10.0            # relative gate
+    z = z[-0.691 + 10 * np.log10(z) > rel]
+    return float(-0.691 + 10 * np.log10(z.mean()))
+
+
+def limit_peaks(x, sr: int = 48000, ceiling: float = SB_PEAK_CEILING):
+    """Hold peaks under `ceiling` with a smooth look-ahead limiter, instead of hard clipping."""
+    env = np.abs(x).max(axis=1) if x.ndim == 2 else np.abs(x)
+    if len(env) == 0 or env.max() <= ceiling:
+        return x
+    blk = 64
+    nb = -(-len(env) // blk)
+    padded = np.zeros(nb * blk, dtype=env.dtype)
+    padded[:len(env)] = env
+    need = np.minimum(1.0, ceiling / np.maximum(padded.reshape(nb, blk).max(axis=1), 1e-9))
+    g = need.copy()
+    for k in (1, 2, 3):                                      # look ahead ~4 ms so the gain is already down
+        g[:-k] = np.minimum(g[:-k], need[k:])
+    rel = math.exp(-blk / (0.08 * sr))                       # then let go over ~80 ms
+    gl = g.tolist()
+    for i in range(1, nb):
+        back = 1.0 - (1.0 - gl[i - 1]) * rel
+        if back < gl[i]:
+            gl[i] = back
+    g = np.array(gl)
+    edges = np.minimum(np.concatenate(([g[0]], g)), np.concatenate((g, [g[-1]])))   # never above either block
+    gain = np.interp(np.arange(nb * blk), np.arange(nb + 1) * blk, edges)[:len(env)].astype(np.float32)
+    y = x * (gain[:, None] if x.ndim == 2 else gain)
+    return np.clip(y, -1.0, 1.0).astype(np.float32)
+
+
+_MEASURE = object()
+
+
+def balance_loudness(data, sr: int, lufs=_MEASURE):
+    """Bring a clip to SB_TARGET_LUFS. `lufs` is its loudness if already known (None = silent).
+    Returns (new data, gain in dB applied)."""
+    if lufs is _MEASURE:
+        lufs = loudness_lufs(data, sr)
+    if lufs is None:
+        return data, 0.0
+    gain_db = max(-SB_MAX_CUT_DB, min(SB_MAX_BOOST_DB, SB_TARGET_LUFS - lufs))
+    y = (data * (10 ** (gain_db / 20))).astype(np.float32)
+    return limit_peaks(y, sr), gain_db
+
+
+def trim_range(n: int, sr: int, start: float = 0.0, end: float = 0.0):
+    """A sound's trim settings (seconds; end 0 = to the end) -> sample range (a, b) inside 0..n."""
+    a = min(n, max(0, int(round((start or 0) * sr))))
+    b = n if not end or end <= 0 else min(n, int(round(end * sr)))
+    return a, max(a, b)
+
+
+def prepare_sound(data, sr: int, start: float = 0.0, end: float = 0.0, balance: bool = True, lufs=_MEASURE):
+    """Cut a soundboard clip to its trim range and (optionally) balance its loudness.
+    `lufs`: the trimmed clip's loudness if already known. Returns (audio, gain in dB applied by balancing)."""
+    n = len(data)
+    a, b = trim_range(n, sr, start, end)
+    y = np.array(data[a:b], dtype=np.float32, copy=True)
+    fade = min(int(SB_EDGE_FADE_S * sr), len(y) // 2)
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        if y.ndim == 2:
+            ramp = ramp[:, None]
+        if a > 0:
+            y[:fade] *= ramp
+        if b < n:
+            y[-fade:] *= ramp[::-1]
+    if balance and len(y):
+        return balance_loudness(y, sr, lufs)
+    return y, 0.0
 
 
 class _Clip:
@@ -2213,6 +2337,7 @@ QPushButton#closebtn:hover { background: #c42b1c; color: #ffffff; }
 QPushButton#iconbtn { background: transparent; border: none; border-radius: 5px; padding: 0;
                   min-width: 34px; max-width: 34px; min-height: 32px; }
 QPushButton#iconbtn:hover { background: $hover; color: $accent; }
+QPushButton#iconbtn[on="true"] { color: $accent; }
 QPushButton#keybtn { min-width: 150px; font-weight: 600; }
 QPushButton#keybtn[bound="true"] { border: 1px solid $accent; color: $accent; }
 QListWidget#folders { padding: 6px; }
@@ -2232,10 +2357,10 @@ QLabel#cardtitle { font-size: 11pt; font-weight: 600; }
 QLabel#muted { color: $muted; }
 QDialog#notesdlg { background: $root_bg; }
 QTextBrowser#notes { background: $card; border: 1px solid $border; border-radius: 8px; padding: 8px 12px; }
-QLineEdit, QPlainTextEdit, QComboBox { background: $input; border: 1px solid $border;
+QLineEdit, QPlainTextEdit, QComboBox, QAbstractSpinBox { background: $input; border: 1px solid $border;
                   border-bottom: 1px solid $muted; border-radius: 5px; padding: 6px 8px;
                   selection-background-color: $accent; selection-color: $on_accent; }
-QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QComboBox:on { border-bottom: 2px solid $accent; }
+QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QComboBox:on, QAbstractSpinBox:focus { border-bottom: 2px solid $accent; }
 QComboBox::drop-down { border: none; width: 28px; }
 QComboBox::down-arrow { image: url("$arrow"); width: 10px; height: 10px; }
 QComboBox QAbstractItemView { background: $card; border: 1px solid $border; padding: 4px;
@@ -2696,6 +2821,252 @@ class Popout(QWidget):
 
 # --------------------------------------------------------------------------- main window
 
+class WaveformView(QWidget):
+    """Shows a sound's waveform with two handles (trim start and end) you drag with the mouse."""
+
+    changed = Signal()
+    MIN_LEN_S = 0.05
+
+    def __init__(self, data, sr: int, theme: dict):
+        super().__init__()
+        env = np.abs(data).max(axis=1) if data.ndim == 2 else np.abs(data)
+        self.n, self.sr, self.t = len(env), sr, theme
+        per = max(1, -(-self.n // 4000))
+        padded = np.zeros(-(-self.n // per) * per, dtype=np.float32)
+        padded[:self.n] = env
+        self.peaks = padded.reshape(-1, per).max(axis=1)
+        top = float(self.peaks.max()) if len(self.peaks) else 0.0
+        if top > 0:
+            self.peaks = self.peaks / top   # scale to fit, so quiet sounds are still easy to see
+        self.per = per
+        self.start, self.end = 0, self.n
+        self.playhead = None
+        self._drag = None
+        self.setMinimumHeight(150)
+        self.setMouseTracking(True)
+
+    # sample <-> pixel
+    def _x(self, s: int) -> float:
+        return 6 + (self.width() - 12) * (s / max(1, self.n))
+
+    def _s(self, x: float) -> int:
+        return int(round((x - 6) / max(1, self.width() - 12) * self.n))
+
+    def set_range(self, start: int, end: int):
+        gap = min(self.n, int(self.MIN_LEN_S * self.sr))
+        start = max(0, min(start, self.n - gap))
+        end = max(start + gap, min(end, self.n))
+        if (start, end) != (self.start, self.end):
+            self.start, self.end = start, end
+            self.update()
+            self.changed.emit()
+
+    def set_playhead(self, s):
+        self.playhead = s
+        self.update()
+
+    def paintEvent(self, _e):
+        t = self.t
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(QPen(QColor(t["border"]), 1))
+        p.setBrush(QColor(t["input"]))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 6, 6)
+        mid, amp = h / 2, h / 2 - 10
+        cols = max(1, w - 12)
+        edges = np.linspace(0, len(self.peaks), cols + 1).astype(int)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        inside, outside = QColor(t["accent"]), QColor(t["muted"])
+        outside.setAlpha(110)
+        for i in range(cols):
+            a, b = edges[i], max(edges[i] + 1, edges[i + 1])
+            v = float(self.peaks[a:b].max()) if a < len(self.peaks) else 0.0
+            s = (a + b) / 2 * self.per
+            p.setPen(inside if self.start <= s <= self.end else outside)
+            y = max(0.5, v * amp)
+            p.drawLine(int(6 + i), int(mid - y), int(6 + i), int(mid + y))
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        shade = QColor(t["bg"])
+        shade.setAlpha(120)
+        x0, x1 = self._x(self.start), self._x(self.end)
+        p.fillRect(QRectF(1, 1, x0 - 1, h - 2), shade)
+        p.fillRect(QRectF(x1, 1, w - x1 - 1, h - 2), shade)
+        for x in (x0, x1):
+            p.setPen(QPen(QColor(t["accent"]), 2))
+            p.drawLine(QPoint(int(x), 4), QPoint(int(x), h - 4))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(t["accent"]))
+            p.drawRoundedRect(QRectF(x - 5, 2, 10, 14), 3, 3)
+        if self.playhead is not None:
+            p.setPen(QPen(QColor(t["text"]), 1.5))
+            xp = self._x(self.playhead)
+            p.drawLine(QPoint(int(xp), 2), QPoint(int(xp), h - 2))
+        p.end()
+
+    def _nearest(self, x: float) -> str:
+        return "start" if abs(x - self._x(self.start)) <= abs(x - self._x(self.end)) else "end"
+
+    def _move(self, which: str, x: float):
+        s = self._s(x)
+        if which == "start":
+            self.set_range(s, self.end)
+        else:
+            self.set_range(self.start, s)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            x = e.position().x()
+            self._drag = self._nearest(x)   # clicking anywhere moves the closest edge there
+            self._move(self._drag, x)
+
+    def mouseMoveEvent(self, e):
+        x = e.position().x()
+        if self._drag:
+            self._move(self._drag, x)
+            return
+        near = min(abs(x - self._x(self.start)), abs(x - self._x(self.end))) < 10
+        self.setCursor(Qt.CursorShape.SizeHorCursor if near else Qt.CursorShape.ArrowCursor)
+
+    def mouseReleaseEvent(self, _e):
+        self._drag = None
+
+
+class TrimDialog(QDialog):
+    """Cut the start and end off a soundboard sound, with a preview."""
+
+    PREVIEW = "trim_preview"
+
+    def __init__(self, main, snd: dict, data, sr: int):
+        super().__init__(main)
+        self.main, self.snd, self.data, self.sr = main, snd, data, sr
+        self.dur = len(data) / sr
+        self.setObjectName("notesdlg")
+        self.setWindowTitle(f"Trim {snd['name']}")
+        self.resize(720, 360)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 16)
+        lay.setSpacing(12)
+        head = QLabel(f"Trim {snd['name']}")
+        head.setObjectName("cardtitle")
+        lay.addWidget(head)
+        hint = QLabel("Drag the two handles (or click where an edge should go) to keep only the part you want. "
+                      "The rest isn't deleted, so you can always widen it again.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        self.wave = WaveformView(data, sr, main.theme)
+        a, b = trim_range(len(data), sr, snd.get("trim_start", 0), snd.get("trim_end", 0))
+        self.wave.set_range(a, b)
+        self.wave.changed.connect(self._wave_changed)
+        lay.addWidget(self.wave, 1)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.start_box, self.end_box = self._time_box(), self._time_box()
+        for label, box in (("Start", self.start_box), ("End", self.end_box)):
+            lab = QLabel(label)
+            lab.setObjectName("muted")
+            row.addWidget(lab)
+            row.addWidget(box)
+            row.addSpacing(10)
+        self.start_box.valueChanged.connect(lambda v: self.wave.set_range(int(round(v * sr)), self.wave.end))
+        self.end_box.valueChanged.connect(lambda v: self.wave.set_range(self.wave.start, int(round(v * sr))))
+        self.length = QLabel()
+        self.length.setObjectName("muted")
+        row.addWidget(self.length)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        btns = QHBoxLayout()
+        self.play_btn = QPushButton("▶  Preview")
+        self.play_btn.clicked.connect(self._toggle_preview)
+        btns.addWidget(self.play_btn)
+        reset = QPushButton("Use whole sound")
+        reset.clicked.connect(lambda: self.wave.set_range(0, len(data)))
+        btns.addWidget(reset)
+        btns.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("Save")
+        save.setObjectName("accent")
+        save.setDefault(True)
+        save.clicked.connect(self.accept)
+        btns.addWidget(cancel)
+        btns.addWidget(save)
+        lay.addLayout(btns)
+
+        self._t0 = None
+        self.timer = QTimer(self)
+        self.timer.setInterval(30)
+        self.timer.timeout.connect(self._tick)
+        self._wave_changed()
+
+    def _time_box(self):
+        box = QDoubleSpinBox()
+        box.setDecimals(2)
+        box.setSingleStep(0.05)
+        box.setSuffix(" s")
+        box.setRange(0, round(self.dur, 2))
+        box.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        box.setFixedWidth(90)
+        return box
+
+    def _wave_changed(self):
+        for box, s in ((self.start_box, self.wave.start), (self.end_box, self.wave.end)):
+            box.blockSignals(True)
+            box.setValue(s / self.sr)
+            box.blockSignals(False)
+        self.length.setText(f"Keeps {(self.wave.end - self.wave.start) / self.sr:.2f} s of {self.dur:.2f} s")
+        if self._t0 is not None:
+            self._stop_preview()
+
+    def _toggle_preview(self):
+        if self._t0 is not None:
+            self._stop_preview()
+            return
+        cfg, snd = self.main.cfg, self.snd
+        start, end = self.wave.start / self.sr, self.wave.end / self.sr
+        try:
+            audio, _gain = prepare_sound(self.data, self.sr, start, end, cfg["sb_balance"])
+            volume = snd.get("volume", 100) / 100 * cfg["sb_volume"] / 100
+            self.main.worker.player.play_sound(self.PREVIEW, audio, self.sr, self.main.sound_outputs(), volume)
+        except Exception as e:
+            log(traceback.format_exc())
+            self.main.set_status(f"Couldn't preview: {e}")
+            return
+        self._t0 = time.monotonic()
+        self.play_btn.setText("■  Stop")
+        self.timer.start()
+
+    def _tick(self):
+        if self._t0 is None:
+            return
+        s = self.wave.start + int((time.monotonic() - self._t0) * self.sr)
+        if s >= self.wave.end or not self.main.worker.player.is_playing(self.PREVIEW):
+            self._stop_preview()
+            return
+        self.wave.set_playhead(s)
+
+    def _stop_preview(self):
+        self._t0 = None
+        self.timer.stop()
+        self.wave.set_playhead(None)
+        self.play_btn.setText("▶  Preview")
+        self.main.worker.player.cancel_sound(self.PREVIEW)
+
+    def done(self, r):
+        self._stop_preview()
+        super().done(r)
+
+    def result_range(self):
+        """(trim_start, trim_end) in seconds, with 0 meaning 'from the beginning' / 'to the end'."""
+        start = round(self.wave.start / self.sr, 3)
+        end = 0 if self.wave.end >= len(self.data) else round(self.wave.end / self.sr, 3)
+        return start, end
+
+
 SECTIONS = ["Speak", "Soundboard", "Voice", "Audio", "Settings"]
 
 
@@ -2819,6 +3190,11 @@ class MainWindow(QWidget):
             self._on_key_captured(event[1], event[2])
         elif kind == "status":
             self.set_status(event[1])
+        elif kind == "sound_lufs":   # a sound's measured loudness, saved so it isn't measured again
+            snd = self._sound(event[1])
+            if snd:
+                snd["lufs"] = event[2]
+                self.save_later()
         elif kind == "stt_toggle":
             self.set_stt(not self.cfg["stt_enabled"])
         elif kind == "stt_state":
@@ -3935,6 +4311,8 @@ class MainWindow(QWidget):
         v.addLayout(split)
 
         opts = Card("Options")
+        opts.row(None, self._check("sb_balance", "Balance sound volumes, so quiet and loud sounds all play at the "
+                                                 "same level"))
         opts.row(None, self._check("sb_monitor", "Also play sounds on my 'Also play on' device, so I hear them too"))
         opts.row(None, self._check("sb_press_again_stops", "Pressing a sound's key while it plays stops it "
                                                            "(otherwise it restarts)"))
@@ -4176,6 +4554,17 @@ class MainWindow(QWidget):
             vol.valueChanged.connect(vol_changed)
             h.addWidget(vol)
 
+            cut = QPushButton("\ue8c6")
+            cut.setObjectName("iconbtn")
+            cut.setFont(icon_font(14))
+            trimmed = bool(snd.get("trim_start") or snd.get("trim_end"))
+            cut.setProperty("on", trimmed)
+            cut.setToolTip("Trim (cut the start or end)" + (
+                f"\nNow plays {snd.get('trim_start', 0):.2f} s to "
+                + (f"{snd['trim_end']:.2f} s" if snd.get("trim_end") else "the end") if trimmed else ""))
+            cut.clicked.connect(lambda _=False, sid=sid: self.trim_sound(sid))
+            h.addWidget(cut)
+
             mv = QPushButton("\ue8de")
             mv.setObjectName("iconbtn")
             mv.setFont(icon_font(14))
@@ -4249,25 +4638,83 @@ class MainWindow(QWidget):
         if self.cfg["sb_press_again_stops"] and player.is_playing(sid):
             player.cancel_sound(sid)
             return
-        outs = [self.cfg["output_device"]]
-        mon = self.cfg["monitor_device"]
-        if self.cfg["sb_monitor"] and mon and mon != self.cfg["output_device"]:
-            outs.append(mon)
+        outs = self.sound_outputs()
         volume = snd.get("volume", 100) / 100 * self.cfg["sb_volume"] / 100
+        balance = self.cfg["sb_balance"]
 
         def job():
             try:
                 if np is None or sd is None:
                     raise RuntimeError("audio libraries missing")
-                audio = self.sound_cache.get(sid)
-                if audio is None:
-                    audio = self.sound_cache[sid] = load_audio_file(snd["path"])
-                player.play_sound(sid, audio[0], audio[1], outs, volume)
+                player.play_sound(sid, self._sound_audio(snd, balance), 48000, outs, volume)
                 self.post("status", f"♪  {snd['name']}")
             except Exception as e:
                 log(traceback.format_exc())
                 self.post("status", f"Error playing {snd['name']}: {e}")
         threading.Thread(target=job, daemon=True).start()
+
+    def sound_outputs(self) -> list:
+        outs = [self.cfg["output_device"]]
+        mon = self.cfg["monitor_device"]
+        if self.cfg["sb_monitor"] and mon and mon != self.cfg["output_device"]:
+            outs.append(mon)
+        return outs
+
+    def _sound_audio(self, snd, balance: bool):
+        """A sound, trimmed and balanced, ready to play (48 kHz stereo). Cached until its settings change.
+        Its measured loudness is saved in the settings, so it's only measured once."""
+        start, end = snd.get("trim_start", 0), snd.get("trim_end", 0)
+        key = (snd["path"], start, end, balance)
+        hit = self.sound_cache.get(snd["id"])
+        if hit and hit[0] == key:
+            return hit[1]
+        data, sr = load_audio_file(snd["path"])
+        lufs = _MEASURE
+        if balance:
+            known = snd.get("lufs")
+            if isinstance(known, list) and len(known) == 3 and known[:2] == [start, end]:
+                lufs = known[2]
+            else:
+                a, b = trim_range(len(data), sr, start, end)
+                lufs = loudness_lufs(data[a:b], sr)
+                self.post("sound_lufs", snd["id"], [start, end, None if lufs is None else round(lufs, 2)])
+        audio, gain = prepare_sound(data, sr, start, end, balance, lufs)
+        if balance:
+            log(f"sound '{snd['name']}': balanced by {gain:+.1f} dB")
+        self.sound_cache[snd["id"]] = (key, audio)
+        return audio
+
+    def trim_sound(self, sid):
+        snd = self._sound(sid)
+        if not snd:
+            return
+        if np is None:
+            self.set_status("Trimming needs the audio libraries")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            data, sr = load_audio_file(snd["path"])
+        except Exception as e:
+            log(traceback.format_exc())
+            self.set_status(f"Couldn't open {snd['name']}: {e}")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not len(data):
+            self.set_status(f"{snd['name']} has no sound in it")
+            return
+        dlg = TrimDialog(self, snd, data, sr)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        start, end = dlg.result_range()
+        if (start, end) == (snd.get("trim_start", 0), snd.get("trim_end", 0)):
+            return
+        snd["trim_start"], snd["trim_end"] = start, end
+        snd.pop("lufs", None)
+        self.sound_cache.pop(sid, None)
+        self.save_later()
+        self._sb_rebuild()
+        self.set_status(f"Trimmed {snd['name']}" if start or end else f"{snd['name']} plays in full again")
 
     def _capture_key(self, sid, button):
         if keyboard is None:

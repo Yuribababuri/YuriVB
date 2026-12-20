@@ -43,6 +43,8 @@ From version 1.8.2, YuriVB updates itself.
 - Bound keys work everywhere, including in games. The game still receives the key press, so choose keys your game doesn't use.
 - Sounds play through the same output as the voice, so friends hear them too if you use a virtual cable. They can also play on your **Also play on** device. Speech and sounds can play at the same time.
 - Each sound has its own volume, and there's a master volume. Your **Stop** hotkey stops speech and every sound.
+- **Balanced volumes:** YuriVB measures how loud each sound is and plays them all at the same level, so quiet clips are turned up and loud ones turned down. The volume sliders still work on top of that. Turn it off under **Soundboard → Options → Balance sound volumes**.
+- **Trim:** click a sound's scissors button to cut off the start or end. Drag the two handles over the waveform (or type the times), press **Preview** to hear it, then **Save**. Nothing is deleted from the file, so you can widen it again or click **Use whole sound**. A trimmed sound's scissors button is highlighted.
 
 ## Voice input (speech to text)
 
