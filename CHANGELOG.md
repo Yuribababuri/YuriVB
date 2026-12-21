@@ -4,6 +4,13 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.9.7
+
+### Fixed
+- **Voice input no longer gets stuck on noises.** Now and then a cough, laugh or buzz made Whisper write the same sound over and over ("Barararara…"), which could hold up voice input for several seconds and spoke nonsense. YuriVB now stops it after a sensible length for how long you talked, so those takes finish quickly.
+- **Live text while you talk is quicker,** so it never makes you wait for your final words.
+- YuriVB no longer says "Names and words" when it didn't hear anything.
+
 ## 1.9.6
 
 ### Added
