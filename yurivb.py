@@ -39,7 +39,7 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.9.6"
+APP_VERSION = "1.9.7"
 
 from PySide6.QtCore import QObject, QPoint, QRectF, QRegularExpression, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPainter,
@@ -1313,7 +1313,16 @@ def clean_transcript(segments) -> str:
             continue   # Whisper itself thinks this bit was not speech
         parts.append(seg.text.strip())
     text = " ".join(p for p in parts if p).strip()
+    if text.lower().startswith("names and words"):
+        return ""   # Whisper read back the "Names and words" hint instead of hearing anything
     return "" if text.lower() in HALLUCINATIONS else text
+
+
+def stt_token_limit(seconds: float) -> int:
+    """Most words Whisper may write for a take this long. Fast talk is about 5 tokens a second, so this is
+    plenty for real speech, but it stops Whisper looping on a noise ("Barararara…") for seconds at a time.
+    Kept under 200 so it always fits next to the "Names and words" hint (Whisper caps the hint at 223)."""
+    return int(min(200, 24 + 10 * seconds))
 
 
 def level_db(x) -> float:
@@ -1778,6 +1787,7 @@ class SpeechToText(threading.Thread):
         words = self.app.cfg["stt_words"].strip()
         segments, _info = self.model.transcribe(
             audio, language="en", beam_size=5, condition_on_previous_text=False, without_timestamps=True,
+            max_new_tokens=stt_token_limit(len(audio) / 16000),
             initial_prompt=(f"Names and words: {words}." if words else None))
         text = clean_transcript(segments)
         log(f"stt: {len(audio) / 16000:.1f}s -> {time.monotonic() - t0:.2f}s: {text!r}")
@@ -1797,7 +1807,8 @@ class SpeechToText(threading.Thread):
         words = self.app.cfg["stt_words"].strip()
         segments, _info = self.model.transcribe(
             audio, language="en", beam_size=1, condition_on_previous_text=False, without_timestamps=True,
-            vad_filter=False, initial_prompt=(f"Names and words: {words}." if words else None))
+            vad_filter=False, temperature=0.0, max_new_tokens=stt_token_limit(len(audio) / 16000),
+            initial_prompt=(f"Names and words: {words}." if words else None))
         text = clean_transcript(segments)
         if text:
             self.app.post("stt_partial", take, text)
