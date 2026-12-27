@@ -4,6 +4,23 @@ Each version lists what was **added** (new things), what was **changed**, and wh
 YuriVB shows these notes before it updates, and again after the update finishes.
 When you publish a release, write the next version's notes here first.
 
+## 1.9.8
+
+### Changed
+- **New soundboard look.** Folders are now a sidebar of letter tiles with a count of the sounds in each one, and sounds are a compact numbered list showing the name, length and hotkey, so many more fit on screen.
+- **Double-click a sound to play it**, or select it and press **Enter**. Playing, setting a key, volume, trimming, renaming, moving and removing are in the strip under the list, and most are in the right-click menu too.
+- The soundboard's options are now under the **Options** button at the top.
+
+### Added
+- **A key that stops all sounds.** Set it under **Soundboard → Options**, or in **Settings → Hotkeys**. It stops the soundboard but leaves speech alone.
+- **One sound at a time.** Turn it on under **Soundboard → Options** and playing a sound cuts off the current one. Pressing the same sound's key again starts it from the beginning.
+- **Tile colours.** Right-click a folder and choose **Tile colour**. Tiles use the YuriVB logo's magenta-to-seafoam gradient by default.
+
+### Fixed
+- **Sound keys now work while you're moving.** Holding other keys, like W, A, S, D, Shift or Ctrl, no longer blocks a sound's key. If you use both F1 and Ctrl+F1, Ctrl+F1 only plays its own sound. The pop-out, stop and voice input hotkeys also work while you hold ordinary keys.
+- Holding a sound's key down no longer restarts it over and over.
+- Adding several sounds at once now copies every file into YuriVB. Before, only the first was sure to be copied, so the others could stop working if you moved or deleted the originals.
+
 ## 1.9.7
 
 ### Fixed

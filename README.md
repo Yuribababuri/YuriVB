@@ -37,14 +37,18 @@ From version 1.8.2, YuriVB updates itself.
 
 ## Soundboard
 
-- **Folders:** the left side of the Soundboard lists **All sounds**, **Unsorted** and your own folders. Click **+ New folder** to make one. Double-click a folder to rename it, and right-click it to rename or delete it. Use the folder button on any sound to move it into a folder.
+- **Folders:** the left side of the Soundboard lists **All sounds**, **Unsorted** and your own folders. Click **+ New folder** to make one. Double-click a folder to rename it, and right-click it to rename or delete it. Right-click a folder and choose **Tile colour** to change its tile. To move a sound, right-click it and choose **Move to folder**.
+- **Playing sounds:** double-click a sound, or select it and press **Enter**. The strip under the list has the selected sound's play button, key, volume, trim, rename (F2), move and remove buttons.
 - Click **Add sounds…** to add WAV, MP3, OGG or FLAC files. They go into the folder you have open. YuriVB keeps its own copy, so a sound still works if you move or delete the original.
-- Click a sound's **Set key** button, then press any key or combination, for example `F9`, `Num 5`, `Ctrl+1` or `Alt+Shift+H`. **Esc** cancels and **Backspace** removes the key.
+- Select a sound and click **Set key** under the list, then press any key or combination, for example `F9`, `Num 5`, `Ctrl+1` or `Alt+Shift+H`. **Esc** cancels and **Backspace** removes the key.
 - Bound keys work everywhere, including in games. The game still receives the key press, so choose keys your game doesn't use.
 - Sounds play through the same output as the voice, so friends hear them too if you use a virtual cable. They can also play on your **Also play on** device. Speech and sounds can play at the same time.
+- **Sound keys work while you play:** you can hold other keys, like W to walk or Shift to run, and still press a sound's key.
+- **Stop key:** choose **Options → Set a key that stops all sounds** (also in **Settings → Hotkeys**). It stops the soundboard but not speech.
+- **One sound at a time:** turn this on under **Options** and playing a sound cuts off the current one.
 - Each sound has its own volume, and there's a master volume. Your **Stop** hotkey stops speech and every sound.
 - **Balanced volumes:** YuriVB measures how loud each sound is and plays them all at the same level, so quiet clips are turned up and loud ones turned down. The volume sliders still work on top of that. Turn it off under **Soundboard → Options → Balance sound volumes**.
-- **Trim:** click a sound's scissors button to cut off the start or end. Drag the two handles over the waveform (or type the times), press **Preview** to hear it, then **Save**. Nothing is deleted from the file, so you can widen it again or click **Use whole sound**. A trimmed sound's scissors button is highlighted.
+- **Trim:** select a sound and click the scissors button under the list to cut off the start or end. Drag the two handles over the waveform (or type the times), press **Preview** to hear it, then **Save**. Nothing is deleted from the file, so you can widen it again or click **Use whole sound**. A trimmed sound's scissors button is highlighted.
 
 ## Voice input (speech to text)
 

@@ -39,18 +39,20 @@ import wave
 
 from string import Template
 
-APP_VERSION = "1.9.7"
+APP_VERSION = "1.9.8"
 
-from PySide6.QtCore import QObject, QPoint, QRectF, QRegularExpression, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QPainter,
-                           QPalette, QPen,
+from PySide6.QtCore import QObject, QPoint, QRect, QRectF, QRegularExpression, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (QActionGroup, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon,
+                           QImage, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
                            QRegularExpressionValidator)
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
+                               QDialog,
                                QDoubleSpinBox, QFileDialog,
-                               QInputDialog, QListWidgetItem, QMenu, QMessageBox, QStyle,
-                               QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QInputDialog, QListWidgetItem, QMenu, QMessageBox, QStyle, QStyledItemDelegate,
+                               QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
                                QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider,
-                               QStackedWidget, QTextBrowser, QVBoxLayout, QWidget)
+                               QStackedWidget, QTextBrowser, QToolButton, QTreeWidget, QTreeWidgetItem,
+                               QVBoxLayout, QWidget)
 
 IS_WIN = sys.platform == "win32"
 APP_NAME = "YuriVB"
@@ -139,12 +141,14 @@ DEFAULTS = {
     "accent_hex": "#7c5cff",
     "unlocked_themes": [],
     "win_geom": None,
-    "sounds": [],                        # [{id, name, path, hotkey, volume, folder, trim_start, trim_end, lufs}]
+    "sounds": [],                        # [{id, name, path, hotkey, volume, folder, trim_start, trim_end, lufs, length}]
     "sb_volume": 100,
     "sb_balance": True,                  # play every sound at the same loudness (quiet ones raised, loud ones lowered)
     "sb_monitor": True,                  # soundboard also plays on the "Also play on" device
     "sb_press_again_stops": False,
-    "sb_folders": [],                    # [{id, name}]; a sound's "folder" is a folder id, "" = Unsorted
+    "sb_one_at_a_time": False,           # playing a sound cuts off the sound that's playing
+    "sb_stop_hotkey": "",                # stops every sound, but not speech
+    "sb_folders": [],                    # [{id, name, color}]; a sound's "folder" is a folder id, "" = Unsorted
     "sb_current_folder": "*",            # "*" = All sounds
     "stt_enabled": False,                # voice input (speech to text) mode
     "stt_on_startup": False,
@@ -497,10 +501,10 @@ class DeviceOutput:
             old.done.set()
         return clip
 
-    def cancel(self, key=None, keep=None):
-        """Cancel one clip, or every clip except `keep`."""
+    def cancel(self, key=None, keep=()):
+        """Cancel one clip, or every clip except those in `keep`."""
         with self.lock:
-            keys = [key] if key is not None else [k for k in self.clips if k != keep]
+            keys = [key] if key is not None else [k for k in self.clips if k not in keep]
             for k in keys:
                 c = self.clips.pop(k, None)
                 if c:
@@ -544,7 +548,7 @@ class Player:
     def stop_sounds(self):
         with self.lock:
             for out in self.outputs.values():
-                out.cancel(keep=self.TTS)
+                out.cancel(keep=(self.TTS,))
 
     def reset(self):
         with self.lock:
@@ -605,8 +609,12 @@ class Player:
         if errors:
             raise RuntimeError("; ".join(errors))
 
-    def play_sound(self, key, data, sr: int, device_names: list, volume: float):
-        """Start a soundboard sound and return straight away."""
+    def play_sound(self, key, data, sr: int, device_names: list, volume: float, solo: bool = False):
+        """Start a soundboard sound and return straight away. `solo` cuts off the other sounds first."""
+        if solo:
+            with self.lock:
+                for out in self.outputs.values():
+                    out.cancel(keep=(self.TTS, "cue"))
         clips, errors = self._submit_all(key, data * volume if volume != 1.0 else data, sr, device_names)
         if errors:
             raise RuntimeError("; ".join(errors))
@@ -1816,27 +1824,105 @@ class SpeechToText(threading.Thread):
 
 # --------------------------------------------------------------------------- hotkeys
 
+class HotkeyMatcher:
+    """Decides which hotkeys a key press triggers.
+
+    The keyboard library only fires a hotkey when exactly its keys are down, so holding W to walk blocked
+    every sound key. Here other keys may be held too. "Loose" hotkeys (the soundboard's) also ignore extra
+    Ctrl / Shift / Alt, which games use for sprinting and crouching. If the keys held match several hotkeys,
+    the more specific one wins: Ctrl+F1 doesn't also trigger F1.
+    """
+    REPEAT_S = 1.2        # a key-down this soon after the last one, with no key-up, is Windows' auto-repeat
+    STALE_S = 2.0         # after this long, check that a modifier is really still down (its key-up can get lost)
+
+    def __init__(self, bindings, modifiers: dict, really_down=lambda group: True):
+        """bindings: [(parts, event, loose)]; parts: one collection of scan codes per key in the hotkey.
+        modifiers: {scan code: "ctrl" / "shift" / "alt" / "alt gr" / "windows"}."""
+        self.modifiers, self.really_down = modifiers, really_down
+        self.bindings = []
+        for parts, event, loose in bindings:
+            parts = [frozenset(p) for p in parts]
+            plain = [p for p in parts if not any(c in modifiers for c in p)]
+            # The press that triggers it: any of its normal keys, or for Ctrl+Shift and the like, any of its keys.
+            self.bindings.append((parts, frozenset().union(*(plain or parts)), event, loose))
+        self.held: dict = {}      # scan code -> time of its last key-down
+
+    def key_up(self, code):
+        self.held.pop(code, None)
+
+    def key_down(self, code, now: float) -> list:
+        """The events to fire for this key press."""
+        last = self.held.get(code)
+        self.held[code] = now
+        if last is not None and now - last < self.REPEAT_S:
+            return []
+        for c, since in list(self.held.items()):
+            if c in self.modifiers and now - since > self.STALE_S and not self.really_down(self.modifiers[c]):
+                self.held.pop(c, None)
+        held = set(self.held)
+        matches = []
+        for parts, triggers, event, loose in self.bindings:
+            if code not in triggers or not all(p & held for p in parts):
+                continue
+            used = set().union(*(p & held for p in parts))
+            extra = {self.modifiers[c] for c in held - used if c in self.modifiers}
+            if extra and (not loose or "windows" in extra):
+                continue
+            matches.append((used, event))
+        return [event for used, event in matches if not any(used < other for other, _e in matches)]
+
+
 class Hotkeys:
+    VK = {"shift": (0x10,), "ctrl": (0x11,), "alt": (0x12,), "alt gr": (0xA5,), "windows": (0x5B, 0x5C)}
+
     def __init__(self, app):
-        self.app, self.handles = app, []
+        self.app, self.handles, self.hook, self.matcher = app, [], None, None
 
     def apply(self, toggle: str, stop: str, sounds=(), extra=()) -> str:
+        """sounds: soundboard hotkeys, which also work with extra modifiers held. Both are [(keys, event)]."""
         if keyboard is None:
             return "Global hotkeys unavailable (keyboard module missing)."
         self.clear()
-        errors = []
-        bindings = [(toggle, ("toggle_popout",)), (stop, ("stop",))]
-        bindings += [(combo, ("sound", sid)) for combo, sid in sounds]
-        bindings += list(extra)
-        for combo, event in bindings:
+        errors, matched = [], []
+        bindings = [(toggle, ("toggle_popout",), False), (stop, ("stop",), False)]
+        bindings += [(combo, event, False) for combo, event in extra]
+        bindings += [(combo, event, True) for combo, event in sounds]
+        for combo, event, loose in bindings:
             combo = (combo or "").strip().lower()
             if not combo:
                 continue
             try:
-                self.handles.append(keyboard.add_hotkey(combo, lambda e=event: self.app.post(*e)))
+                steps = keyboard.parse_hotkey(combo)
+                if len(steps) == 1:
+                    matched.append((steps[0], event, loose))
+                else:   # "ctrl+k, x": keys pressed one after another are left to the library
+                    self.handles.append(keyboard.add_hotkey(combo, lambda e=event: self.app.post(*e)))
             except Exception as ex:
                 errors.append(f"'{combo}': {ex}")
+        if matched:
+            try:
+                modifiers = {code: name for name in ("ctrl", "shift", "alt", "alt gr", "windows")
+                             for code in keyboard.key_to_scan_codes(name, False)}
+                self.matcher = HotkeyMatcher(matched, modifiers, self._really_down)
+                self.hook = keyboard.hook(self._event)
+            except Exception as ex:
+                errors.append(str(ex))
         return "; ".join(errors)
+
+    def _really_down(self, group: str) -> bool:
+        if not IS_WIN or group not in self.VK:
+            return True
+        return any(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000 for vk in self.VK[group])
+
+    def _event(self, e):   # on the keyboard library's thread; returning something true would stop other handlers
+        matcher = self.matcher
+        if matcher is None:
+            return
+        if e.event_type == keyboard.KEY_UP:
+            matcher.key_up(e.scan_code)
+            return
+        for event in matcher.key_down(e.scan_code, time.monotonic()):
+            self.app.post(*event)
 
     def clear(self):
         for h in self.handles:
@@ -1845,6 +1931,12 @@ class Hotkeys:
             except Exception:
                 pass
         self.handles = []
+        if self.hook is not None:
+            try:
+                keyboard.unhook(self.hook)
+            except Exception:
+                pass
+        self.hook = self.matcher = None
 
 # --------------------------------------------------------------------------- SteamVR controller input
 
@@ -2293,7 +2385,30 @@ def _grad(a: str, b: str, diagonal: bool = False) -> str:
     return f"qlineargradient(x1:0, y1:0, {end}, stop:0 {a}, stop:1 {b})"
 
 
+LOGO_A, LOGO_B = "#e81dc3", "#5fe5be"   # the app icon's gradient: magenta (top left) to seafoam (bottom right)
+SB_TILE_COLORS = [("Orange", "#e8831f"), ("Red", "#d01515"), ("Pink", "#e0559b"), ("Purple", "#9a6be0"),
+                  ("Blue", "#3f8fe0"), ("Teal", "#23b3a0"), ("Green", "#5bab3a"), ("Yellow", "#e0b020")]
+
+
+def _soundboard_colors(t: dict) -> dict:
+    """The soundboard's own colours: charcoal, or the theme's colours in a special theme."""
+    if not t["custom_accent"]:
+        return dict(sb_side=t["card"], sb_bg=t["input"], sb_sel=mix(t["card"], t["text"], 0.16),
+                    sb_line=mix(t["card"], t["text"], 0.24), sb_text=mix(t["text"], t["card"], 0.12))
+    if t["light"]:
+        return dict(sb_side="#e9e9e9", sb_bg="#ffffff", sb_sel="#d6d6d6", sb_line="#c4c4c4", sb_text="#303030")
+    return dict(sb_side="#323232", sb_bg="#282828", sb_sel="#4a4a4a", sb_line="#5c5c5c", sb_text="#d2d2d2")
+
+
 def build_theme(cfg: dict) -> dict:
+    t = _build_theme(cfg)
+    t.update(_soundboard_colors(t))
+    t["logo_fill"] = _grad(LOGO_A, LOGO_B, diagonal=True)
+    t["logo_fill_hover"] = _grad(mix(LOGO_A, "#ffffff", 0.18), mix(LOGO_B, "#ffffff", 0.18), diagonal=True)
+    return t
+
+
+def _build_theme(cfg: dict) -> dict:
     tid = cfg["theme"]
     spec = THEMES.get(tid)
     if spec and (not spec["code_hash"] or tid in cfg.get("unlocked_themes", [])):
@@ -2389,18 +2504,36 @@ QPushButton#iconbtn { background: transparent; border: none; border-radius: 5px;
                   min-width: 34px; max-width: 34px; min-height: 32px; }
 QPushButton#iconbtn:hover { background: $hover; color: $accent; }
 QPushButton#iconbtn[on="true"] { color: $accent; }
-QPushButton#keybtn { min-width: 150px; font-weight: 600; }
+QPushButton#keybtn { min-width: 130px; font-weight: 600; }
 QPushButton#keybtn[bound="true"] { border: 1px solid $accent; color: $accent; }
-QListWidget#folders { padding: 6px; }
-QListWidget#folders::item { padding: 8px 10px; margin: 1px 0; }
-QListWidget#folders::item:selected { background: $hover; color: $text; border-left: 3px solid $accent; }
-QListWidget#folders QLineEdit { padding: 2px 6px; }
+QFrame#sbframe { background: $sb_bg; border: 1px solid $border; }
+QFrame#sbside, QFrame#sbbar { background: $sb_side; border: none; }
+QListWidget#folders { background: $sb_side; border: none; border-radius: 0; padding: 0; }
+QListWidget#folders QLineEdit { padding: 2px 4px; }
+QPushButton#sbnew { background: transparent; border: none; border-radius: 0; padding: 9px 10px; text-align: left;
+                  color: $muted; }
+QPushButton#sbnew:hover { background: $hover; color: $text; }
+QPushButton#sbplay { background: $logo_fill; color: #ffffff; border: none; border-radius: 3px; padding: 0;
+                  min-width: 40px; max-width: 40px; min-height: 32px; }
+QPushButton#sbplay:hover { background: $logo_fill_hover; }
+QPushButton#sbplay:disabled { background: $sb_sel; }
+QTreeWidget#sounds { background: $sb_bg; border: none; color: $sb_text; font-size: 9pt; }
+QTreeWidget#sounds::item { height: 22px; border: none; padding: 0 4px; }
+QTreeWidget#sounds::item:hover:!selected { background: $sb_side; }
+QTreeWidget#sounds::item:selected { background: $sb_sel; color: $text; border-top: 1px solid $sb_line;
+                  border-bottom: 1px solid $sb_line; }
+QTreeWidget#sounds QLineEdit { padding: 0 3px; border-radius: 0; }
+QTreeWidget#sounds QHeaderView { background: $sb_side; border: none; }
+QTreeWidget#sounds QHeaderView::section { background: $sb_side; color: $muted; border: none; padding: 5px 4px;
+                  font-size: 9pt; }
+QToolButton#menubtn { background: $card; border: 1px solid $border; border-radius: 5px; padding: 7px 16px; }
+QToolButton#menubtn:hover { background: $hover; }
+QToolButton#menubtn::menu-indicator { image: none; }
 QMenu { background: $card; border: 1px solid $border; border-radius: 6px; padding: 4px; }
 QMenu::item { padding: 6px 28px 6px 12px; border-radius: 4px; }
 QMenu::item:selected { background: $hover; color: $text; }
 QMenu::item:disabled { color: $muted; }
 QMenu::separator { height: 1px; background: $border; margin: 4px 8px; }
-QFrame#sbrow { background: transparent; border: none; border-bottom: 1px solid $border; border-radius: 0; }
 QScrollArea, #page { background: transparent; border: none; }
 QLabel#pagetitle { font-size: 20pt; font-weight: 600; }
 QFrame#card { background: $card; border: 1px solid $border; border-radius: 8px; }
@@ -2872,6 +3005,147 @@ class Popout(QWidget):
 
 # --------------------------------------------------------------------------- main window
 
+def sound_length(snd: dict):
+    """How long a sound plays for, in seconds, after trimming. None = not known (yet, or the file won't open)."""
+    full = snd.get("length")
+    if not full:
+        return None
+    end = min(snd.get("trim_end") or full, full)
+    return max(end - snd.get("trim_start", 0), 0.0)
+
+
+def pretty_length(seconds) -> str:
+    return "" if seconds is None else f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
+
+
+def tile_fill(r: QRectF, color) -> QLinearGradient:
+    """The gradient for a folder tile: the YuriVB logo's, or a shaded single colour the user picked."""
+    fill = QLinearGradient(r.topLeft(), r.bottomLeft() if color else r.bottomRight())
+    fill.setColorAt(0, QColor(color or LOGO_A))
+    fill.setColorAt(1, QColor(mix(color, "#000000", 0.19) if color else LOGO_B))
+    return fill
+
+
+def draw_folder_tile(p: QPainter, r: QRectF, color, letter: str) -> None:
+    """A folder's square tile with its first letter. An empty letter draws a house (All sounds)."""
+    fill = tile_fill(r, color)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(fill)
+    if not letter:
+        w, h = r.width(), r.height()
+        house = QPainterPath()
+        for i, (x, y) in enumerate(((.5, .02), (1, .5), (.86, .5), (.86, .98), (.6, .98), (.6, .62), (.4, .62),
+                                    (.4, .98), (.14, .98), (.14, .5), (0, .5))):
+            at = (r.x() + x * w, r.y() + y * h)
+            house.moveTo(*at) if i == 0 else house.lineTo(*at)
+        house.closeSubpath()
+        p.drawPath(house)
+        return
+    p.drawRoundedRect(r, 3, 3)
+    font = QFont(p.font())
+    font.setPixelSize(int(r.height() * 0.84))
+    font.setWeight(QFont.Weight.Bold)
+    p.setFont(font)
+    p.setPen(QColor("#2d2d2d" if color and contrast(color, "#2d2d2d") >= 2.3 else "#ffffff"))
+    p.drawText(r, Qt.AlignmentFlag.AlignCenter, letter)
+
+
+class FolderDelegate(QStyledItemDelegate):
+    """A soundboard folder: letter tile, name, and how many sounds are in it."""
+    ROW, TILE = 40, 32
+    COUNT = Qt.ItemDataRole.UserRole + 1
+    COLOR = Qt.ItemDataRole.UserRole + 2
+
+    def __init__(self, main, parent):
+        super().__init__(parent)
+        self.main = main
+
+    def sizeHint(self, option, index):
+        return QSize(0, self.ROW)
+
+    def _tile(self, r: QRect) -> QRect:
+        return QRect(r.x() + 2, r.y() + (r.height() - self.TILE) // 2, self.TILE, self.TILE)
+
+    def paint(self, p, option, index):
+        t, r = self.main.theme, option.rect
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if selected or option.state & QStyle.StateFlag.State_MouseOver:
+            p.fillRect(r, QColor(t["sb_sel"] if selected else t["hover"]))
+        font = QFont(option.font)
+        font.setPointSize(9)
+        font.setBold(selected)
+        tile = self._tile(r)
+        name = index.data(Qt.ItemDataRole.DisplayRole) or ""
+        letter = "" if index.data(Qt.ItemDataRole.UserRole) == "*" else (name.strip()[:1] or "?")
+        p.setFont(font)
+        draw_folder_tile(p, QRectF(tile), index.data(self.COLOR), letter)
+        p.setFont(font)
+        p.setPen(QColor(t["text"] if selected else t["sb_text"]))
+        fm = QFontMetrics(font)
+        count = str(index.data(self.COUNT))
+        text = QRect(tile.right() + 6, r.y(), r.right() - tile.right() - 12, r.height())
+        middle = Qt.AlignmentFlag.AlignVCenter
+        p.drawText(text, middle | Qt.AlignmentFlag.AlignRight, count)
+        text.setRight(text.right() - fm.horizontalAdvance(count) - 8)
+        p.drawText(text, middle | Qt.AlignmentFlag.AlignLeft,
+                   fm.elidedText(name, Qt.TextElideMode.ElideMiddle, text.width()))
+        p.restore()
+
+    def updateEditorGeometry(self, editor, option, index):
+        r = option.rect
+        left = self._tile(r).right() + 3
+        editor.setGeometry(QRect(left, r.y() + 6, r.right() - left - 3, r.height() - 12))
+
+
+class SoundList(QTreeWidget):
+    """The numbered list of sounds. Double-click or Enter plays one, F2 renames it."""
+    NUMBER, NAME, LENGTH, HOTKEY, FOLDER = range(5)
+    play = Signal(str)
+
+    def __init__(self, main):
+        super().__init__()
+        self.main = main
+        self.setObjectName("sounds")
+        self.setHeaderLabels(["", "Name", "Length", "Hotkey", "Folder"])
+        self.setRootIsDecorated(False)
+        self.setIndentation(0)
+        self.setUniformRowHeights(True)
+        self.setAllColumnsShowFocus(True)
+        self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        head = self.header()
+        head.setSectionsMovable(False)
+        head.setStretchLastSection(False)
+        head.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        for col, width in ((self.NUMBER, 44), (self.LENGTH, 54), (self.HOTKEY, 150), (self.FOLDER, 110)):
+            head.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
+            head.resizeSection(col, width)
+        head.setSectionResizeMode(self.NAME, QHeaderView.ResizeMode.Stretch)
+        self.itemDoubleClicked.connect(lambda it, _col: self.play.emit(it.data(0, Qt.ItemDataRole.UserRole)))
+
+    def rename(self, it=None):
+        it = it or self.currentItem()
+        if it:
+            self.editItem(it, self.NAME)
+
+    def keyPressEvent(self, e):
+        if self.main._capturing:   # a key is being chosen for a sound: don't play or rename with it
+            return
+        if self.state() == QAbstractItemView.State.EditingState:   # Enter that ends a rename lands here too
+            return
+        it = self.currentItem()
+        if it and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.play.emit(it.data(0, Qt.ItemDataRole.UserRole))
+        elif it and e.key() == Qt.Key.Key_F2:
+            self.rename(it)
+        else:
+            super().keyPressEvent(e)
+
+
 class WaveformView(QWidget):
     """Shows a sound's waveform with two handles (trim start and end) you drag with the mouse."""
 
@@ -3134,6 +3408,9 @@ class MainWindow(QWidget):
         self.sound_cache: dict = {}
         self._sound_pressed: dict = {}
         self._capturing = None
+        self._sound_turn = 0         # goes up when sounds are cut off, so one that's still loading doesn't start
+        self._sb_selected = None     # id of the sound selected in the soundboard list
+        self._lengths_tried = set()  # sound files whose length has been read (or couldn't be)
         self.theme = build_theme(self.cfg)
         self._theme_key = None
 
@@ -3235,12 +3512,16 @@ class MainWindow(QWidget):
                 self.popout.toggle()
         elif kind == "stop":
             self.stop()
+        elif kind == "stop_sounds":
+            self.stop_sounds()
         elif kind == "sound":
             self.play_sound(event[1])
         elif kind == "key_captured":
             self._on_key_captured(event[1], event[2])
         elif kind == "status":
             self.set_status(event[1])
+        elif kind == "sound_lengths":   # how long each sound file is, for the soundboard list
+            self._show_lengths(event[1])
         elif kind == "sound_lufs":   # a sound's measured loudness, saved so it isn't measured again
             snd = self._sound(event[1])
             if snd:
@@ -3403,6 +3684,7 @@ class MainWindow(QWidget):
 
     def stop(self):
         self.worker.stop()
+        self._sound_turn += 1
         self.worker.player.stop_sounds()
         self.set_status("Stopped")
 
@@ -3425,7 +3707,9 @@ class MainWindow(QWidget):
         self.setWindowOpacity(self.cfg["game_opacity"] / 100 if self.cfg["mode"] == "game" else 1.0)
 
     def _register_hotkeys(self) -> str:
-        sounds = [(x["hotkey"], x["id"]) for x in self.cfg["sounds"] if x.get("hotkey")]
+        sounds = [(x["hotkey"], ("sound", x["id"])) for x in self.cfg["sounds"] if x.get("hotkey")]
+        sounds.append((self.cfg["sb_stop_hotkey"], ("stop_sounds",)))
+        self._show_sb_stop_key()
         extra = [(self.cfg["stt_toggle_hotkey"], ("stt_toggle",))]
         return self.hotkeys.apply(self.cfg["popout_hotkey"], self.cfg["stop_hotkey"], sounds, extra)
 
@@ -4296,93 +4580,242 @@ class MainWindow(QWidget):
 
     # ---------------------------------------------------------------- soundboard
     def _page_soundboard(self):
-        page, body, v = self._page("Soundboard")
+        page, body, v = self._page("Soundboard", scroll=False)
+        v.takeAt(0)
+        self.sb_title = body.findChild(QLabel, "pagetitle")
+        self.sb_count = QLabel()
+        self.sb_count.setObjectName("muted")
         top = QHBoxLayout()
-        add = QPushButton("Add sounds…")
-        add.setObjectName("accent")
-        add.clicked.connect(self.add_sounds)
-        stop = QPushButton("Stop all sounds")
-        stop.clicked.connect(lambda: (self.worker.player.stop_sounds(), self.set_status("Sounds stopped")))
-        top.addWidget(add)
-        top.addWidget(stop)
+        top.setSpacing(8)
+        top.addWidget(self.sb_title)
+        top.addSpacing(4)
+        top.addWidget(self.sb_count)
         top.addStretch(1)
         master = QLabel("Master volume")
         master.setObjectName("muted")
         top.addWidget(master)
         mv = self._slider("sb_volume", 0, 150, "%")
-        mv.setFixedWidth(220)
+        mv.setFixedWidth(170)
         top.addWidget(mv)
+        self.sb_stop = stop = QPushButton("Stop all")
+        stop.clicked.connect(self.stop_sounds)
+        top.addWidget(stop)
+        opts = QToolButton()
+        opts.setObjectName("menubtn")
+        opts.setText("Options")
+        opts.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(opts)
+        for key, text in (("sb_balance", "Balance sound volumes, so quiet and loud sounds play at the same level"),
+                          ("sb_monitor", "Also play sounds on my 'Also play on' device, so I hear them too"),
+                          ("sb_one_at_a_time", "One sound at a time: playing a sound cuts off the current one"),
+                          ("sb_press_again_stops", "Playing a sound again stops it (otherwise it restarts)")):
+            act = menu.addAction(text)
+            act.setCheckable(True)
+            act.setChecked(bool(self.cfg[key]))
+            act.toggled.connect(lambda on, key=key: (self.cfg.__setitem__(key, on), self.save_later()))
+        menu.addSeparator()
+        self.sb_stop_action = menu.addAction("", self._capture_stop_key)
+        opts.setMenu(menu)
+        top.addWidget(opts)
+        add = QPushButton("Add sounds…")
+        add.setObjectName("accent")
+        add.clicked.connect(self.add_sounds)
+        top.addWidget(add)
         v.addLayout(top)
 
-        split = QHBoxLayout()
-        split.setSpacing(14)
+        frame = QFrame()
+        frame.setObjectName("sbframe")
+        split = QHBoxLayout(frame)
+        split.setContentsMargins(1, 1, 1, 1)
+        split.setSpacing(0)
         side = QFrame()
-        side.setObjectName("card")
-        side.setFixedWidth(220)
+        side.setObjectName("sbside")
+        side.setFixedWidth(190)
         sv = QVBoxLayout(side)
-        sv.setContentsMargins(10, 12, 10, 10)
-        sv.setSpacing(6)
-        fl = QLabel("Folders")
-        fl.setObjectName("cardtitle")
-        sv.addWidget(fl)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(0)
         self.sb_folders_list = lw = QListWidget()
         lw.setObjectName("folders")
-        lw.setStyleSheet("QListWidget#folders { background: transparent; border: none; }")
+        lw.setItemDelegate(FolderDelegate(self, lw))
+        lw.setMouseTracking(True)
+        lw.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         lw.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         lw.customContextMenuRequested.connect(self._folder_menu)
         lw.currentItemChanged.connect(self._folder_selected)
         lw.itemChanged.connect(self._folder_renamed)
-        lw.setMinimumHeight(220)
         sv.addWidget(lw, 1)
         newf = QPushButton("+  New folder")
+        newf.setObjectName("sbnew")
         newf.clicked.connect(lambda: self.new_folder(edit=True))
         sv.addWidget(newf)
-        hint = QLabel("Double-click a folder to rename it. Right-click for more.")
-        hint.setObjectName("muted")
-        hint.setWordWrap(True)
-        sv.addWidget(hint)
-        split.addWidget(side, 0, Qt.AlignmentFlag.AlignTop)
+        split.addWidget(side)
 
-        self.sb_card = Card()
-        self.sb_card.v.setSpacing(4)
-        head = QHBoxLayout()
-        self.sb_title = QLabel()
-        self.sb_title.setObjectName("cardtitle")
-        self.sb_count = QLabel()
-        self.sb_count.setObjectName("muted")
-        head.addWidget(self.sb_title)
-        head.addSpacing(8)
-        head.addWidget(self.sb_count)
-        head.addStretch(1)
-        self.sb_card.v.addLayout(head)
-        self.sb_list = QVBoxLayout()
-        self.sb_list.setSpacing(0)
-        self.sb_card.v.addLayout(self.sb_list)
-        split.addWidget(self.sb_card, 1, Qt.AlignmentFlag.AlignTop)
-        v.addLayout(split)
-
-        opts = Card("Options")
-        opts.row(None, self._check("sb_balance", "Balance sound volumes, so quiet and loud sounds all play at the "
-                                                 "same level"))
-        opts.row(None, self._check("sb_monitor", "Also play sounds on my 'Also play on' device, so I hear them too"))
-        opts.row(None, self._check("sb_press_again_stops", "Pressing a sound's key while it plays stops it "
-                                                           "(otherwise it restarts)"))
-        tip = QLabel("Click a sound's key button, then press any key or combination, e.g. F9, Num 5, Ctrl+1 or "
-                     "Alt+Shift+H. Esc cancels, Backspace removes the key. Bound keys work everywhere, even in "
-                     "games, and the game still receives the key press, so pick keys the game doesn't use. "
-                     "Your Stop hotkey (Settings) stops speech and every sound.")
-        tip.setObjectName("muted")
-        tip.setWordWrap(True)
-        opts.row(None, tip)
-        v.addWidget(opts)
-        v.addStretch(1)
+        right = QVBoxLayout()
+        right.setSpacing(0)
+        self.sb_empty = QLabel()
+        self.sb_empty.setObjectName("muted")
+        self.sb_empty.setWordWrap(True)
+        self.sb_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sb_empty.setMargin(40)
+        right.addWidget(self.sb_empty, 1)
+        self.sb_table = tw = SoundList(self)
+        tw.play.connect(self.play_sound)
+        tw.currentItemChanged.connect(self._sb_select)
+        tw.itemChanged.connect(self._sound_renamed)
+        tw.customContextMenuRequested.connect(self._sound_menu)
+        right.addWidget(tw, 1)
+        right.addWidget(self._sb_bar())
+        split.addLayout(right, 1)
+        v.addWidget(frame, 1)
         for snd in self.cfg["sounds"]:
             snd.setdefault("folder", "")
         if self.cfg["sb_current_folder"] not in ["*", ""] + [f["id"] for f in self.cfg["sb_folders"]]:
             self.cfg["sb_current_folder"] = "*"
         self._sb_folders_rebuild()
         self._sb_rebuild()
+        self._read_lengths()
         return page
+
+    def _sb_bar(self):
+        """The strip under the list: everything you can do with the selected sound."""
+        self.sb_bar = bar = QFrame()
+        bar.setObjectName("sbbar")
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(10, 7, 8, 7)
+        h.setSpacing(6)
+
+        def icon(glyph, tip, run):
+            b = QPushButton(glyph)
+            b.setObjectName("iconbtn")
+            b.setFont(icon_font(14))
+            b.setToolTip(tip)
+            b.clicked.connect(lambda: run(self._sb_selected))
+            return b
+        play = icon("\ue768", "Play (or double-click the sound, or press Enter)", self.play_sound)
+        play.setObjectName("sbplay")
+        h.addWidget(play)
+        self.sb_name = QLabel()
+        self.sb_name.setMinimumWidth(60)
+        h.addWidget(self.sb_name, 1)
+        self.sb_key = QPushButton()
+        self.sb_key.setObjectName("keybtn")
+        self.sb_key.setFocusPolicy(Qt.FocusPolicy.NoFocus)   # so Space/Enter while choosing don't click it again
+        self.sb_key.setToolTip("Click, then press any key or combination, e.g. F9, Num 5, Ctrl+1 or Alt+Shift+H.\n"
+                               "Esc cancels, Backspace removes the key. Keys work everywhere, even in games, and\n"
+                               "the game still gets the key press, so pick keys the game doesn't use. They also work\n"
+                               "while you hold other keys, like W to walk or Shift to run.")
+        self.sb_key.clicked.connect(lambda: self._capture_key(self._sb_selected))
+        h.addWidget(self.sb_key)
+        self.sb_vol = QSlider(Qt.Orientation.Horizontal)
+        self.sb_vol.setRange(0, 150)
+        self.sb_vol.setFixedWidth(110)
+        self.sb_vol.valueChanged.connect(self._sb_volume_changed)
+        h.addWidget(self.sb_vol)
+        self.sb_cut = icon("\ue8c6", "", self.trim_sound)
+        h.addWidget(self.sb_cut)
+        h.addWidget(icon("\ue8ac", "Rename (F2)", lambda _sid: self.sb_table.rename()))
+        mv = icon("\ue8de", "Move to folder", lambda sid: self._move_menu(sid, mv))
+        h.addWidget(mv)
+        h.addWidget(icon("\ue74d", "Remove", self.remove_sound))
+        return bar
+
+    def _sb_volume_changed(self, val):
+        self.sb_vol.setToolTip(f"Volume of this sound: {val}%")
+        snd = self._sound(self._sb_selected)
+        if snd:
+            snd["volume"] = val
+            self.save_later()
+
+    def _sb_show_selected(self):
+        """Update the strip under the list for the selected sound."""
+        snd = self._sound(self._sb_selected)
+        self.sb_bar.setEnabled(bool(snd))
+        self.sb_bar.setVisible(bool(self.sb_table.topLevelItemCount()))
+        self.sb_name.setText(QFontMetrics(self.sb_name.font()).elidedText(
+            snd["name"], Qt.TextElideMode.ElideMiddle, 220) if snd else "Click a sound to select it")
+        combo = snd.get("hotkey", "") if snd else ""
+        self.sb_key.setText("Press keys…" if snd and self._capturing == snd["id"]
+                            else self.pretty_combo(combo) or "Set key")
+        self.sb_key.setProperty("bound", bool(combo))
+        self.sb_vol.blockSignals(True)
+        self.sb_vol.setValue(int(snd.get("volume", 100)) if snd else 100)
+        self.sb_vol.blockSignals(False)
+        self.sb_vol.setToolTip(f"Volume of this sound: {self.sb_vol.value()}%")
+        trimmed = bool(snd and (snd.get("trim_start") or snd.get("trim_end")))
+        self.sb_cut.setProperty("on", trimmed)
+        self.sb_cut.setToolTip("Trim (cut the start or end)" + (
+            f"\nNow plays {snd.get('trim_start', 0):.2f} s to "
+            + (f"{snd['trim_end']:.2f} s" if snd.get("trim_end") else "the end") if trimmed else ""))
+        for w in (self.sb_key, self.sb_cut):   # so the style sheet notices the changed properties
+            w.style().unpolish(w)
+            w.style().polish(w)
+
+    def _sb_select(self, cur, _prev=None):
+        self._sb_selected = cur.data(0, Qt.ItemDataRole.UserRole) if cur else None
+        self._sb_show_selected()
+
+    def _sound_renamed(self, it, col):
+        snd = self._sound(it.data(0, Qt.ItemDataRole.UserRole))
+        if not snd or col != SoundList.NAME:
+            return
+        snd["name"] = it.text(col).strip() or snd["name"]
+        self.sb_table.blockSignals(True)
+        it.setText(col, snd["name"])
+        self.sb_table.blockSignals(False)
+        self.save_later()
+        self._sb_show_selected()
+
+    def _sound_menu(self, pos):
+        it = self.sb_table.itemAt(pos)
+        if not it:
+            return
+        sid = it.data(0, Qt.ItemDataRole.UserRole)
+        menu = QMenu(self)
+        menu.addAction("Play", lambda: self.play_sound(sid))
+        menu.addSeparator()
+        menu.addAction("Rename", lambda: self.sb_table.rename(it))
+        menu.addAction("Set key…", lambda: self._capture_key(sid))
+        menu.addAction("Trim…", lambda: self.trim_sound(sid))
+        self._fill_move_menu(menu.addMenu("Move to folder"), sid)
+        menu.addSeparator()
+        menu.addAction("Remove", lambda: self.remove_sound(sid))
+        menu.exec(self.sb_table.viewport().mapToGlobal(pos))
+
+    def _read_lengths(self):
+        """Read how long new sounds are, in the background. Each length is saved, so it's only read once."""
+        todo = [(x["id"], x["path"]) for x in self.cfg["sounds"]
+                if not x.get("length") and x["path"] not in self._lengths_tried]
+        if not todo:
+            return
+        self._lengths_tried.update(path for _sid, path in todo)
+
+        def job():
+            found = {}
+            try:
+                import soundfile as sf
+            except Exception as e:
+                log(f"sound lengths: {e}")
+                return
+            for sid, path in todo:
+                try:
+                    found[sid] = round(sf.info(path).duration, 2)
+                except Exception as e:
+                    log(f"sound length of {os.path.basename(path)}: {e}")
+            self.post("sound_lengths", found)
+        threading.Thread(target=job, daemon=True).start()
+
+    def _show_lengths(self, found: dict):
+        for snd in self.cfg["sounds"]:
+            if snd["id"] in found:
+                snd["length"] = found[snd["id"]]
+        self.save_later()
+        self.sb_table.blockSignals(True)
+        for i in range(self.sb_table.topLevelItemCount()):
+            it = self.sb_table.topLevelItem(i)
+            snd = self._sound(it.data(0, Qt.ItemDataRole.UserRole))
+            if snd:
+                it.setText(SoundList.LENGTH, pretty_length(sound_length(snd)))
+        self.sb_table.blockSignals(False)
 
     # ---- folders
     def _folder_name(self, fid):
@@ -4396,13 +4829,16 @@ class MainWindow(QWidget):
         lw = self.sb_folders_list
         lw.blockSignals(True)
         lw.clear()
-        icon = self.style().standardIcon(QStyle.StandardPixmap.SP_DirIcon)
-        entries = [("*", "All sounds"), ("", "Unsorted")] + [(f["id"], f["name"]) for f in self.cfg["sb_folders"]]
-        for fid, name in entries:
+        entries = [("*", "All sounds", None), ("", "Unsorted", None)]
+        entries += [(f["id"], f["name"], f.get("color")) for f in self.cfg["sb_folders"]]
+        for fid, name, color in entries:
             n = len(self.cfg["sounds"]) if fid == "*" else sum(1 for x in self.cfg["sounds"] if x.get("folder", "") == fid)
-            it = QListWidgetItem(icon, name)
+            it = QListWidgetItem(name)
             it.setData(Qt.ItemDataRole.UserRole, fid)
-            it.setToolTip(f"{n} sound{'s' if n != 1 else ''}")
+            it.setData(FolderDelegate.COUNT, n)
+            it.setData(FolderDelegate.COLOR, color)
+            it.setToolTip(f"{name}: {n} sound{'s' if n != 1 else ''}"
+                          + ("\nDouble-click to rename, right-click for more" if fid not in ("*", "") else ""))
             if fid not in ("*", ""):
                 it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
             lw.addItem(it)
@@ -4496,18 +4932,41 @@ class MainWindow(QWidget):
         fid = it.data(Qt.ItemDataRole.UserRole) if it else None
         if it is not None and fid not in ("*", ""):
             menu.addAction("Rename", lambda: self.sb_folders_list.editItem(it))
+            self._fill_color_menu(menu.addMenu("Tile colour"), fid)
             menu.addAction("Delete folder…", lambda: self.delete_folder(fid))
             menu.addSeparator()
         menu.addAction("New folder", lambda: self.new_folder(edit=True))
         menu.exec(self.sb_folders_list.viewport().mapToGlobal(pos))
 
+    def _fill_color_menu(self, menu, fid):
+        folder = next(f for f in self.cfg["sb_folders"] if f["id"] == fid)
+        group = QActionGroup(menu)
+
+        def pick(color):
+            folder["color"] = color
+            self.save_later()
+            self._sb_folders_rebuild()
+        for name, color in [("YuriVB logo", None)] + SB_TILE_COLORS:
+            pm = QPixmap(16, 16)
+            p = QPainter(pm)
+            p.fillRect(pm.rect(), tile_fill(QRectF(pm.rect()), color))
+            p.end()
+            act = menu.addAction(QIcon(pm), name, lambda color=color: pick(color))
+            act.setCheckable(True)
+            act.setChecked(folder.get("color") == color)
+            group.addAction(act)
+
     def _move_menu(self, sid, button):
-        snd = self._sound(sid)
-        if not snd:
+        if not self._sound(sid):
             return
         menu = QMenu(self)
         title = menu.addAction("Move to folder")
         title.setEnabled(False)
+        self._fill_move_menu(menu, sid)
+        menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+
+    def _fill_move_menu(self, menu, sid):
+        snd = self._sound(sid)
         for fid, name in [("", "Unsorted")] + [(f["id"], f["name"]) for f in self.cfg["sb_folders"]]:
             here = snd.get("folder", "") == fid
             act = menu.addAction(("✓  " if here else "     ") + name, lambda fid=fid: self.move_sound(sid, fid))
@@ -4519,7 +4978,6 @@ class MainWindow(QWidget):
             if ok and name.strip():
                 self.move_sound(sid, self.new_folder(name.strip()[:40], select=False))
         menu.addAction("New folder…", to_new)
-        menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
 
     def move_sound(self, sid, fid):
         snd = self._sound(sid)
@@ -4538,98 +4996,41 @@ class MainWindow(QWidget):
         return " + ".join(part.strip().title() for part in combo.split("+")) if combo else ""
 
     def _sb_rebuild(self):
-        while self.sb_list.count():
-            item = self.sb_list.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
         cur = self.cfg["sb_current_folder"]
         shown = [x for x in self.cfg["sounds"] if cur == "*" or x.get("folder", "") == cur]
-        self.sb_title.setText(self._folder_name(cur))
+        title = "Soundboard" if cur == "*" else self._folder_name(cur)
+        self.sb_title.ensurePolished()
+        self.sb_title.setText(self.sb_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 230))
+        self.sb_title.setToolTip(title)
         self.sb_count.setText(f"{len(shown)} sound{'s' if len(shown) != 1 else ''}")
-        if not shown:
-            empty = QLabel("No sounds yet. Click  Add sounds…  to pick WAV, MP3, OGG or FLAC files."
-                           if cur == "*" else "This folder is empty. Click  Add sounds…  to add sounds here, "
-                                              "or move sounds in with the folder button on each sound.")
-            empty.setWordWrap(True)
-            empty.setObjectName("muted")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setMinimumHeight(90)
-            self.sb_list.addWidget(empty)
-            return
-        for snd in shown:
-            sid = snd["id"]
-            row = QFrame()
-            row.setObjectName("sbrow")
-            h = QHBoxLayout(row)
-            h.setContentsMargins(4, 6, 4, 6)
-            h.setSpacing(10)
-
-            play = QPushButton("\ue768")
-            play.setObjectName("iconbtn")
-            play.setFont(icon_font(14))
-            play.setToolTip("Play")
-            play.clicked.connect(lambda _=False, sid=sid: self.play_sound(sid))
-            h.addWidget(play)
-
-            name = QLineEdit(snd["name"])
-            name.setToolTip(snd["path"])
-
-            def renamed(snd=snd, name=name):
-                snd["name"] = name.text().strip() or snd["name"]
-                self.save_later()
-            name.editingFinished.connect(renamed)
-            h.addWidget(name, 1)
-            if cur == "*":
-                tag = QLabel(self._folder_name(snd.get("folder", "")))
-                tag.setObjectName("muted")
-                h.addWidget(tag)
-
-            key = QPushButton(self.pretty_combo(snd.get("hotkey", "")) or "Set key")
-            key.setObjectName("keybtn")
-            key.setFocusPolicy(Qt.FocusPolicy.NoFocus)   # so Space/Enter while choosing don't click it again
-            key.setProperty("bound", bool(snd.get("hotkey")))
-            key.setToolTip("Click, then press the key or combination to use for this sound")
-            key.clicked.connect(lambda _=False, sid=sid, key=key: self._capture_key(sid, key))
-            h.addWidget(key)
-
-            vol = QSlider(Qt.Orientation.Horizontal)
-            vol.setRange(0, 150)
-            vol.setValue(int(snd.get("volume", 100)))
-            vol.setFixedWidth(120)
-            vol.setToolTip(f"Volume {vol.value()}%")
-
-            def vol_changed(val, snd=snd, vol=vol):
-                snd["volume"] = val
-                vol.setToolTip(f"Volume {val}%")
-                self.save_later()
-            vol.valueChanged.connect(vol_changed)
-            h.addWidget(vol)
-
-            cut = QPushButton("\ue8c6")
-            cut.setObjectName("iconbtn")
-            cut.setFont(icon_font(14))
-            trimmed = bool(snd.get("trim_start") or snd.get("trim_end"))
-            cut.setProperty("on", trimmed)
-            cut.setToolTip("Trim (cut the start or end)" + (
-                f"\nNow plays {snd.get('trim_start', 0):.2f} s to "
-                + (f"{snd['trim_end']:.2f} s" if snd.get("trim_end") else "the end") if trimmed else ""))
-            cut.clicked.connect(lambda _=False, sid=sid: self.trim_sound(sid))
-            h.addWidget(cut)
-
-            mv = QPushButton("\ue8de")
-            mv.setObjectName("iconbtn")
-            mv.setFont(icon_font(14))
-            mv.setToolTip("Move to folder")
-            mv.clicked.connect(lambda _=False, sid=sid, mv=mv: self._move_menu(sid, mv))
-            h.addWidget(mv)
-
-            rm = QPushButton("\ue74d")
-            rm.setObjectName("iconbtn")
-            rm.setFont(icon_font(14))
-            rm.setToolTip("Remove")
-            rm.clicked.connect(lambda _=False, sid=sid: self.remove_sound(sid))
-            h.addWidget(rm)
-            self.sb_list.addWidget(row)
+        self.sb_empty.setText("No sounds yet. Click  Add sounds…  to pick WAV, MP3, OGG or FLAC files."
+                              if cur == "*" else "This folder is empty. Click  Add sounds…  to add sounds here, "
+                                                 "or right-click a sound in another folder and choose Move to folder.")
+        self.sb_empty.setVisible(not shown)
+        tw = self.sb_table
+        tw.setVisible(bool(shown))
+        tw.setColumnHidden(SoundList.FOLDER, cur != "*")
+        scroll = tw.verticalScrollBar().value()
+        tw.blockSignals(True)
+        tw.clear()
+        selected = None
+        for n, snd in enumerate(shown, 1):
+            it = QTreeWidgetItem([str(n), snd["name"], pretty_length(sound_length(snd)),
+                                  self.pretty_combo(snd.get("hotkey", "")).replace(" + ", "+"),
+                                  self._folder_name(snd.get("folder", ""))])
+            it.setData(0, Qt.ItemDataRole.UserRole, snd["id"])
+            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsEditable)
+            it.setToolTip(SoundList.NAME, f"{snd['name']}\n{snd['path']}")
+            tw.addTopLevelItem(it)
+            if snd["id"] == self._sb_selected:
+                selected = it
+        if selected:
+            tw.setCurrentItem(selected)
+        else:
+            self._sb_selected = None
+        tw.blockSignals(False)
+        tw.verticalScrollBar().setValue(scroll)
+        self._sb_show_selected()
 
     def add_sounds(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Add sounds", "",
@@ -4648,12 +5049,14 @@ class MainWindow(QWidget):
                 shutil.copy2(f, target)
             except OSError:
                 target = f
-            folder = self.cfg["sb_current_folder"] if self.cfg["sb_current_folder"] != "*" else ""
+            into = self.cfg["sb_current_folder"] if self.cfg["sb_current_folder"] != "*" else ""
             self.cfg["sounds"].append({"id": uuid.uuid4().hex[:10], "name": stem[:40], "path": target,
-                                       "hotkey": "", "volume": 100, "folder": folder})
+                                       "hotkey": "", "volume": 100, "folder": into})
         self.save_later()
         self._sb_folders_rebuild()
         self._sb_rebuild()
+        self.sb_table.scrollToBottom()
+        self._read_lengths()
         self.set_status(f"Added {len(files)} sound{'s' if len(files) != 1 else ''}")
 
     def remove_sound(self, sid, refresh=True):
@@ -4682,7 +5085,7 @@ class MainWindow(QWidget):
         if not snd:
             return
         now = time.monotonic()
-        if now - self._sound_pressed.get(sid, 0) < 0.25:   # ignore key auto-repeat
+        if now - self._sound_pressed.get(sid, 0) < 0.1:   # one press reported twice
             return
         self._sound_pressed[sid] = now
         player = self.worker.player
@@ -4691,18 +5094,41 @@ class MainWindow(QWidget):
             return
         outs = self.sound_outputs()
         volume = snd.get("volume", 100) / 100 * self.cfg["sb_volume"] / 100
-        balance = self.cfg["sb_balance"]
+        balance, solo = self.cfg["sb_balance"], self.cfg["sb_one_at_a_time"]
+        if solo:
+            self._sound_turn += 1
+        turn = self._sound_turn
 
         def job():
             try:
                 if np is None or sd is None:
                     raise RuntimeError("audio libraries missing")
-                player.play_sound(sid, self._sound_audio(snd, balance), 48000, outs, volume)
+                audio = self._sound_audio(snd, balance)
+                if turn != self._sound_turn:   # stopped, or another sound took over, while this one was loading
+                    return
+                player.play_sound(sid, audio, 48000, outs, volume, solo)
                 self.post("status", f"♪  {snd['name']}")
             except Exception as e:
                 log(traceback.format_exc())
                 self.post("status", f"Error playing {snd['name']}: {e}")
         threading.Thread(target=job, daemon=True).start()
+
+    def stop_sounds(self):
+        """Stop every sound, but not speech."""
+        self._sound_turn += 1
+        self.worker.player.stop_sounds()
+        self.set_status("Sounds stopped")
+
+    def _show_sb_stop_key(self):
+        combo = self.pretty_combo(self.cfg["sb_stop_hotkey"]).replace(" + ", "+")
+        self.sb_stop.setText(f"Stop all ({combo})" if combo and len(combo) <= 12 else "Stop all")
+        self.sb_stop.setToolTip("Stop every sound that's playing" + (f"  ({combo})" if combo else "")
+                                + "\nSet its key under Options")
+        self.sb_stop_action.setText(f"Change the key that stops all sounds ({combo})…" if combo
+                                    else "Set a key that stops all sounds…")
+        line = getattr(self, "sb_stop_line", None)
+        if line is not None and line.text() != self.cfg["sb_stop_hotkey"]:
+            line.setText(self.cfg["sb_stop_hotkey"])
 
     def sound_outputs(self) -> list:
         outs = [self.cfg["output_device"]]
@@ -4767,14 +5193,28 @@ class MainWindow(QWidget):
         self._sb_rebuild()
         self.set_status(f"Trimmed {snd['name']}" if start or end else f"{snd['name']} plays in full again")
 
-    def _capture_key(self, sid, button):
+    STOP_KEY = "sb_stop"   # stands in for a sound's id while choosing the key that stops all sounds
+
+    def _capture_stop_key(self):
+        self._capture_key(self.STOP_KEY)
+        if self._capturing == self.STOP_KEY:
+            self.set_status("Press the key that should stop all sounds… (Esc cancels, Backspace removes it)")
+
+    def _capture_key(self, sid):
+        if sid != self.STOP_KEY and not self._sound(sid):
+            return
         if keyboard is None:
             self.set_status("Key binding unavailable (keyboard module missing)")
             return
         if self._capturing:
             return
         self._capturing = sid
-        button.setText("Press keys…")
+        for i in range(self.sb_table.topLevelItemCount()):
+            it = self.sb_table.topLevelItem(i)
+            if it.data(0, Qt.ItemDataRole.UserRole) == sid:
+                self.sb_table.setCurrentItem(it)
+                it.setText(SoundList.HOTKEY, "Press keys…")
+        self._sb_show_selected()
         self.hotkeys.clear()   # so existing hotkeys don't fire while choosing
 
         def wait():
@@ -4789,20 +5229,31 @@ class MainWindow(QWidget):
     def _on_key_captured(self, sid, combo):
         self._capturing = None
         snd = self._sound(sid)
+        for_stop = sid == self.STOP_KEY
+        what = "Stop all sounds" if for_stop else snd["name"] if snd else ""
         combo = (combo or "").strip().lower()
-        if snd and combo and combo not in ("esc", "escape"):
+        if what and combo in ("", "esc", "escape"):
+            self.set_status("Key not changed")
+        elif what:
+            taken = {self.cfg["popout_hotkey"].lower(): "the pop-out", self.cfg["stop_hotkey"].lower(): "Stop",
+                     self.cfg["stt_toggle_hotkey"].lower(): "voice input on / off"}
+            taken.update({x["hotkey"]: x["name"] for x in self.cfg["sounds"] if x.get("hotkey") and x is not snd})
+            if not for_stop:
+                taken[self.cfg["sb_stop_hotkey"].lower()] = "Stop all sounds"
             if combo in ("backspace", "delete"):
-                snd["hotkey"] = ""
-                self.set_status(f"Key removed from {snd['name']}")
+                combo = ""
+                self.set_status(f"Key removed from {what}")
+            elif combo in taken:
+                self.set_status(f"{self.pretty_combo(combo)} is already used by {taken[combo]}")
+                combo = None
             else:
-                taken = {self.cfg["popout_hotkey"].lower(): "the pop-out", self.cfg["stop_hotkey"].lower(): "Stop"}
-                taken.update({x["hotkey"]: x["name"] for x in self.cfg["sounds"] if x.get("hotkey") and x is not snd})
-                if combo in taken:
-                    self.set_status(f"{self.pretty_combo(combo)} is already used by {taken[combo]}")
+                self.set_status(f"{what} → {self.pretty_combo(combo)}")
+            if combo is not None:
+                if for_stop:
+                    self.cfg["sb_stop_hotkey"] = combo
                 else:
                     snd["hotkey"] = combo
-                    self.set_status(f"{snd['name']} → {self.pretty_combo(combo)}")
-            self.save_later()
+                self.save_later()
         err = self._register_hotkeys()
         if err:
             self.set_status(err)
@@ -5365,6 +5816,8 @@ class MainWindow(QWidget):
         hk = Card("Hotkeys", "These work everywhere, even while a game has focus. Format: ctrl+enter, alt+t, f8…")
         hk.row("Show / hide pop-out", self._line("popout_hotkey"))
         hk.row("Stop speaking", self._line("stop_hotkey"))
+        self.sb_stop_line = self._line("sb_stop_hotkey", placeholder="optional, e.g. f10")
+        hk.row("Stop all sounds", self.sb_stop_line, "Stops the soundboard but not speech. Stop speaking stops both.")
         apply = QPushButton("Apply hotkeys")
         apply.setObjectName("accent")
         apply.clicked.connect(self.apply_hotkeys)
